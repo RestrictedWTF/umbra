@@ -11,3 +11,4 @@ dbgeng = { path = "../dbgeng" }
 extensions = { path = "../extensions" }
 tokio = { workspace = true }
 windows = { workspace = true }
+serde_json = { workspace = true }

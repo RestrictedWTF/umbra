@@ -11,13 +11,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     session.attach_process(pid).await?;
     println!("Attached. Getting registers (fresh attach)...");
     let regs = session.get_registers().await?;
-    println!("Got {} registers, arch={}", regs.registers.len(), regs.architecture);
+    println!(
+        "Got {} registers, arch={}",
+        regs.registers.len(),
+        regs.architecture
+    );
 
     println!("Waiting for event...");
     session.wait_for_event(5000).await?;
     println!("Wait returned. Getting registers...");
     let regs = session.get_registers().await?;
-    println!("Got {} registers after wait, arch={}", regs.registers.len(), regs.architecture);
+    println!(
+        "Got {} registers after wait, arch={}",
+        regs.registers.len(),
+        regs.architecture
+    );
 
     println!("Detaching...");
     session.detach().await?;

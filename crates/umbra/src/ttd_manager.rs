@@ -6,9 +6,6 @@ use common::{DebugError, Result};
 use models::{TtdOpenResult, TtdSeekResult};
 use uuid::Uuid;
 
-/// Manages open TTD replay traces, keyed by a TTD session id. TTD traces are a
-/// separate concept from live/dump debug sessions (a replay cursor over a static
-/// file), so they get their own manager rather than sharing `SessionManager`.
 pub struct TtdManager {
     traces: RwLock<HashMap<String, Arc<Mutex<ttd::TtdTrace>>>>,
 }
@@ -26,15 +23,17 @@ impl TtdManager {
         }
     }
 
-    /// Open a `.run` trace and register it under `session_id` (or a fresh UUID).
-    pub async fn open(&self, trace_path: &str, session_id: Option<String>) -> Result<TtdOpenResult> {
+    pub async fn open(
+        &self,
+        trace_path: &str,
+        session_id: Option<String>,
+    ) -> Result<TtdOpenResult> {
         let id = session_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         if self.traces.read().await.contains_key(&id) {
             return Err(DebugError::InvalidParameter {
                 message: format!("TTD session '{}' already exists", id),
             });
         }
-        // Opening loads/initializes the whole trace and can block; run off-runtime.
         let path = trace_path.to_string();
         let trace = tokio::task::spawn_blocking(move || ttd::open_trace(&path))
             .await
@@ -70,8 +69,6 @@ impl TtdManager {
     }
 
     pub async fn close(&self, session_id: &str) -> Result<String> {
-        // Removing the entry drops the Arc<Mutex<TtdTrace>>; when the last handle
-        // goes away the trace's Drop releases the replay engine and cursor.
         if self.traces.write().await.remove(session_id).is_some() {
             Ok(format!("TTD session {} closed", session_id))
         } else {
@@ -81,8 +78,6 @@ impl TtdManager {
         }
     }
 
-    /// Close every open trace (process shutdown). Dropping the map entries frees
-    /// each replay engine via `TtdTrace::drop`.
     pub async fn close_all(&self) {
         self.traces.write().await.clear();
     }

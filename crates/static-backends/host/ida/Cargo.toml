@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "umbra-ida-host"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "umbra-ida-host"
+path = "src/main.rs"
+
+[dependencies]
+idalib = { git = "https://github.com/blacktop/idalib.git", branch = "sdk-9.4.0" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+uuid = { version = "1.6", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+cc = "1"
+idalib-build = { git = "https://github.com/blacktop/idalib.git", branch = "sdk-9.4.0", package = "idalib-build" }

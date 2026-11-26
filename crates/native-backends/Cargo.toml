@@ -1,0 +1,13 @@
+[package]
+name = "native-backends"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../common" }
+disassembler = { path = "../disassembler" }
+models = { path = "../models" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }

@@ -14,7 +14,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     session.attach_process(pid).await?;
     println!("Attached. Getting registers (fresh attach)...");
     let regs = session.get_registers().await?;
-    println!("Got {} registers, arch={}", regs.registers.len(), regs.architecture);
+    println!(
+        "Got {} registers, arch={}",
+        regs.registers.len(),
+        regs.architecture
+    );
 
     println!("Resuming...");
     session.resume().await?;
@@ -26,7 +30,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Getting registers after resume+interrupt break...");
     let regs = session.get_registers().await?;
-    println!("Got {} registers after interrupt, arch={}", regs.registers.len(), regs.architecture);
+    println!(
+        "Got {} registers after interrupt, arch={}",
+        regs.registers.len(),
+        regs.architecture
+    );
 
     println!("Detaching...");
     session.detach().await?;

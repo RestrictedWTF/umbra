@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 common = { path = "../common" }
+windows = { workspace = true }
 models = { path = "../models" }
 rmcp = { workspace = true, features = ["transport-io"] }
 tokio = { workspace = true }
@@ -16,6 +17,9 @@ tracing-subscriber = { workspace = true }
 uuid = { version = "1.6", features = ["v4"] }
 anyhow = "1.0"
 debugger = { path = "../debugger" }
+native-backends = { path = "../native-backends" }
+static-backends = { path = "../static-backends" }
+disassembler = { path = "../disassembler" }
 dbgeng = { path = "../dbgeng" }
 etw = { path = "../etw" }
 ttd = { path = "../ttd" }

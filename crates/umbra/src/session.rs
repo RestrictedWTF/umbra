@@ -1,22 +1,48 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::RwLock;
-use common::{Result, DebugError};
-use models::{SessionInfo, AttachResult, SessionCreateParams, MemoryRegion, MemoryWriteResult, RegisterState, StackTraceResult, ModuleListResult, ProcessListResult, ThreadListResult, SymbolLookupResult, TypeResolveResult, DisassemblyResult, BreakpointSetResult, BreakpointListResult, DriverListResult, HandleListResult, ExtensionResult, EtwResult};
+use common::{DebugError, Result};
 use debugger::DebugEvent;
 use debugger::DebugSession;
+use models::{
+    AttachResult, BreakpointListResult, BreakpointSetResult, DisassemblyResult, DriverListResult,
+    EtwResult, ExtensionResult, HandleListResult, MemoryRegion, MemoryWriteResult,
+    ModuleListResult, ProcessListResult, RegisterState, SessionCreateParams, SessionInfo,
+    StackTraceResult, SymbolLookupResult, ThreadListResult, TypeResolveResult,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 const MAX_SESSIONS: usize = 16;
 
+fn validate_session_id(id: &str) -> Result<()> {
+    if id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        return Err(DebugError::InvalidParameter {
+            message: "session_id must contain 1 to 256 bytes of non-control text".into(),
+        });
+    }
+    Ok(())
+}
+
+async fn cleanup_failed_session(session: &DebugSession, error: DebugError) -> DebugError {
+    match session.shutdown().await {
+        Ok(()) => error,
+        Err(cleanup) => DebugError::Target {
+            message: format!("{error}; session cleanup failed: {cleanup}"),
+        },
+    }
+}
+
 pub struct SessionEntry {
     pub id: String,
     pub session: Arc<DebugSession>,
+    launch: Option<(String, Option<String>)>,
 }
 
 #[derive(Clone)]
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<String, SessionEntry>>>,
+    lifecycle: Arc<Mutex<()>>,
+    pub(crate) backends: Arc<native_backends::Manager>,
 }
 
 impl std::fmt::Debug for SessionManager {
@@ -31,27 +57,45 @@ impl SessionManager {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            backends: Arc::new(native_backends::Manager::default()),
         }
     }
 
-    /// Look up a session and return a cloned handle, releasing the map lock
-    /// immediately. Callers must NOT hold the map's read guard across a blocking
-    /// debug operation: tokio's `RwLock` is write-preferring, so a single slow op
-    /// holding the read guard would let one queued writer (attach/detach) stall
-    /// every other session's requests.
-    async fn get(&self, session_id: &str) -> Result<Arc<DebugSession>> {
+    pub(crate) async fn get(&self, session_id: &str) -> Result<Arc<DebugSession>> {
         let sessions = self.sessions.read().await;
         sessions
             .get(session_id)
             .map(|e| e.session.clone())
-            .ok_or_else(|| DebugError::SessionNotFound { id: session_id.to_string() })
+            .ok_or_else(|| DebugError::SessionNotFound {
+                id: session_id.to_string(),
+            })
     }
 
     pub async fn create(&self, params: SessionCreateParams) -> Result<AttachResult> {
-        let id = params.session_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        if !matches!(params.target_type.as_str(), "process" | "kernel" | "dump") {
+            return Err(DebugError::InvalidParameter {
+                message: "target_type must be process, kernel, or dump".into(),
+            });
+        }
+        if params.target_type == "process"
+            && params
+                .target
+                .parse::<u32>()
+                .ok()
+                .filter(|pid| *pid > 0)
+                .is_none()
+        {
+            return Err(DebugError::InvalidParameter {
+                message: "pid must be a positive operating-system process ID".into(),
+            });
+        }
+        let id = params
+            .session_id
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        validate_session_id(&id)?;
         let target = params.target.clone();
 
-        // Phase 1: Check collision and capacity under write lock
         {
             let sessions = self.sessions.write().await;
             if sessions.contains_key(&id) {
@@ -70,18 +114,17 @@ impl SessionManager {
                     ),
                 });
             }
-        } // lock dropped here
+        }
 
-        // Phase 2: Create the session (slow COM operations, no lock held)
-        let mut session = DebugSession::create(params.target_type.clone(), params.target.clone()).await?;
+        let mut session =
+            DebugSession::create(params.target_type.clone(), params.target.clone()).await?;
         session.id = id.clone();
 
         if params.target_type == "process" {
             match params.target.parse::<u32>() {
                 Ok(pid) => {
                     if let Err(e) = session.attach_process(pid).await {
-                        let _ = session.shutdown().await;
-                        return Err(e);
+                        return Err(cleanup_failed_session(&session, e).await);
                     }
                 }
                 Err(_) => {
@@ -92,13 +135,11 @@ impl SessionManager {
             }
         } else if params.target_type == "kernel" {
             if let Err(e) = session.attach_kernel(&params.target).await {
-                let _ = session.shutdown().await;
-                return Err(e);
+                return Err(cleanup_failed_session(&session, e).await);
             }
         } else if params.target_type == "dump" {
             if let Err(e) = session.open_dump_file(&params.target).await {
-                let _ = session.shutdown().await;
-                return Err(e);
+                return Err(cleanup_failed_session(&session, e).await);
             }
         } else {
             return Err(DebugError::InvalidParameter {
@@ -109,33 +150,40 @@ impl SessionManager {
             });
         }
 
-        // Phase 3: Re-acquire lock and re-check for collision before inserting
         {
             let mut sessions = self.sessions.write().await;
             if sessions.contains_key(&id) {
-                // Someone else inserted this ID while we were creating — clean up our session
-                let _ = session.shutdown().await;
-                return Err(DebugError::InvalidParameter {
+                drop(sessions);
+                return Err(cleanup_failed_session(&session, DebugError::InvalidParameter {
                     message: format!(
                         "Session ID '{}' was created concurrently by another request. Try again with a different ID.",
                         id
                     ),
-                });
+                }).await);
             }
             if sessions.len() >= MAX_SESSIONS {
-                let _ = session.shutdown().await;
-                return Err(DebugError::InvalidParameter {
-                    message: format!(
-                        "Maximum number of sessions ({}) reached concurrently. Try again.",
-                        MAX_SESSIONS
-                    ),
-                });
+                drop(sessions);
+                return Err(cleanup_failed_session(
+                    &session,
+                    DebugError::InvalidParameter {
+                        message: format!(
+                            "Maximum number of sessions ({}) reached concurrently. Try again.",
+                            MAX_SESSIONS
+                        ),
+                    },
+                )
+                .await);
             }
-            sessions.insert(id.clone(), SessionEntry { id: id.clone(), session: Arc::new(session) });
+            sessions.insert(
+                id.clone(),
+                SessionEntry {
+                    id: id.clone(),
+                    session: Arc::new(session),
+                    launch: None,
+                },
+            );
         }
 
-        // Every branch above either attaches successfully or returns early, so a
-        // session that reaches here is always attached.
         Ok(AttachResult {
             session_id: id,
             status: "attached".to_string(),
@@ -144,48 +192,160 @@ impl SessionManager {
     }
 
     pub async fn destroy(&self, session_id: String) -> Result<String> {
-        // Clean up any ETW trace owned by this session before shutting down.
-        // stop() flushes ETW buffers and can block; run off the async runtime.
+        let _lifecycle = self.lifecycle.lock().await;
+        let session = self.get(&session_id).await?;
         let sid = session_id.clone();
-        let _ = tokio::task::spawn_blocking(move || etw::stop_trace(&sid)).await;
-        let entry = {
+        match tokio::task::spawn_blocking(move || etw::stop_trace(&sid))
+            .await
+            .map_err(|e| DebugError::Target {
+                message: format!("ETW cleanup task failed: {e}"),
+            })? {
+            Ok(_) | Err(DebugError::InvalidParameter { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        session.shutdown().await?;
+        {
             let mut sessions = self.sessions.write().await;
-            sessions.remove(&session_id).ok_or_else(|| {
-                DebugError::SessionNotFound { id: session_id.clone() }
-            })?
-        };
-        let _ = entry.session.shutdown().await;
+            if sessions
+                .get(&session_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.session, &session))
+            {
+                sessions.remove(&session_id);
+            }
+        }
         Ok(format!("Session {} destroyed", session_id))
     }
 
     pub async fn destroy_all(&self) -> Result<()> {
-        let entries: Vec<SessionEntry> = {
-            let mut sessions = self.sessions.write().await;
-            sessions.drain().map(|(_, entry)| entry).collect()
-        };
-        for entry in entries {
-            // Best-effort: stop any ETW trace this session owns.
-            // stop() flushes ETW buffers and can block; run off the async runtime.
-            let sid = entry.id.clone();
-            let _ = tokio::task::spawn_blocking(move || etw::stop_trace(&sid)).await;
-            if let Err(e) = entry.session.shutdown().await {
-                tracing::warn!("Failed to shutdown session {}: {}", entry.id, e);
+        let ids: Vec<_> = self.sessions.read().await.keys().cloned().collect();
+        let mut failures = Vec::new();
+        if let Err(error) = self.backends.close_all().await {
+            failures.push(error.to_string());
+        }
+        for id in ids {
+            if let Err(error) = self.destroy(id.clone()).await {
+                failures.push(format!("{id}: {error}"));
             }
         }
-        // Final sweep: force-stop any ETW trace that outlived its owner so a
-        // real-time session is never orphaned across process shutdown.
-        let _ = tokio::task::spawn_blocking(etw::force_stop_trace).await;
-        Ok(())
+        if let Err(error) = tokio::task::spawn_blocking(etw::force_stop_trace)
+            .await
+            .map_err(|e| DebugError::Target {
+                message: e.to_string(),
+            })
+            .and_then(|r| r)
+        {
+            failures.push(error.to_string());
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(DebugError::Target {
+                message: failures.join("; "),
+            })
+        }
+    }
+
+    pub async fn launch(
+        &self,
+        command_line: String,
+        directory: Option<String>,
+        session_id: Option<String>,
+    ) -> Result<serde_json::Value> {
+        let id = session_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        validate_session_id(&id)?;
+        {
+            let sessions = self.sessions.read().await;
+            if sessions.contains_key(&id) || sessions.len() >= MAX_SESSIONS {
+                return Err(DebugError::InvalidParameter {
+                    message: "Session ID already exists or session limit reached".into(),
+                });
+            }
+        }
+        let mut session = DebugSession::create("process".into(), command_line.clone()).await?;
+        session.id = id.clone();
+        let mut output = match session
+            .native(models::native::NativeOperation::Launch {
+                command_line: command_line.clone(),
+                directory: directory.clone(),
+            })
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                let cleanup = session.shutdown().await;
+                return Err(match cleanup {
+                    Ok(()) => error,
+                    Err(cleanup) => DebugError::Target {
+                        message: format!("{error}; cleanup failed: {cleanup}"),
+                    },
+                });
+            }
+        };
+        let session = Arc::new(session);
+        {
+            let mut sessions = self.sessions.write().await;
+            if sessions.contains_key(&id) || sessions.len() >= MAX_SESSIONS {
+                drop(sessions);
+                let _ = session
+                    .native(models::native::NativeOperation::Terminate {})
+                    .await;
+                session.shutdown().await?;
+                return Err(DebugError::InvalidParameter {
+                    message:
+                        "Concurrent session creation used this ID or reached the session limit"
+                            .into(),
+                });
+            }
+            sessions.insert(
+                id.clone(),
+                SessionEntry {
+                    id: id.clone(),
+                    session,
+                    launch: Some((command_line, directory)),
+                },
+            );
+        }
+        output["session_id"] = serde_json::Value::String(id);
+        Ok(output)
+    }
+
+    pub async fn restart(&self, id: &str) -> Result<serde_json::Value> {
+        let (session, launch) = {
+            let sessions = self.sessions.read().await;
+            let entry = sessions
+                .get(id)
+                .ok_or_else(|| DebugError::SessionNotFound { id: id.into() })?;
+            (entry.session.clone(), entry.launch.clone())
+        };
+        let (command_line, directory) = launch.ok_or_else(|| DebugError::NotSupported {
+            message: "Only targets launched by Umbra can be restarted".into(),
+        })?;
+        let state = session
+            .native(models::native::NativeOperation::Status {})
+            .await?;
+        if state["state"] != "no_target" {
+            if state["state"] == "running" {
+                session.break_execution().await?;
+            }
+            session
+                .native(models::native::NativeOperation::Terminate {})
+                .await?;
+        }
+        self.destroy(id.into()).await?;
+        self.launch(command_line, directory, Some(id.into())).await
     }
 
     pub async fn list(&self) -> Result<Vec<SessionInfo>> {
         let sessions = self.sessions.read().await;
-        Ok(sessions.values().map(|e| SessionInfo {
-            id: e.id.clone(),
-            target_type: e.session.target_type.clone(),
-            target: e.session.target.clone(),
-            status: "active".to_string(),
-        }).collect())
+        Ok(sessions
+            .values()
+            .map(|e| SessionInfo {
+                id: e.id.clone(),
+                target_type: e.session.target_type.clone(),
+                target: e.session.target.clone(),
+                status: "active".to_string(),
+            })
+            .collect())
     }
 
     pub async fn break_execution(&self, session_id: &str) -> Result<String> {
@@ -206,12 +366,15 @@ impl SessionManager {
         Ok("Step executed".to_string())
     }
 
-    pub async fn read_memory(&self, session_id: &str, address: u64, size: u32) -> Result<MemoryRegion> {
+    pub async fn read_memory(
+        &self,
+        session_id: &str,
+        address: u64,
+        size: u32,
+    ) -> Result<MemoryRegion> {
         let session = self.get(session_id).await?;
         let data = session.read_memory(address, size).await?;
         let hex = common::to_hex(&data);
-        // A short buffer means ReadVirtual returned fewer bytes than requested,
-        // typically because the range crossed into unmapped memory.
         let truncated = data.len() < size as usize;
         Ok(MemoryRegion {
             address,
@@ -222,7 +385,12 @@ impl SessionManager {
         })
     }
 
-    pub async fn write_memory(&self, session_id: &str, address: u64, data: Vec<u8>) -> Result<MemoryWriteResult> {
+    pub async fn write_memory(
+        &self,
+        session_id: &str,
+        address: u64,
+        data: Vec<u8>,
+    ) -> Result<MemoryWriteResult> {
         let session = self.get(session_id).await?;
         let written = session.write_memory(address, &data).await?;
         Ok(MemoryWriteResult {
@@ -237,7 +405,11 @@ impl SessionManager {
         session.get_registers().await
     }
 
-    pub async fn stack_trace(&self, session_id: &str, max_frames: Option<u32>) -> Result<StackTraceResult> {
+    pub async fn stack_trace(
+        &self,
+        session_id: &str,
+        max_frames: Option<u32>,
+    ) -> Result<StackTraceResult> {
         let session = self.get(session_id).await?;
         let max = max_frames.unwrap_or(64);
         let frames = session.stack_trace(max).await?;
@@ -262,22 +434,38 @@ impl SessionManager {
         Ok(ThreadListResult { threads })
     }
 
-    pub async fn lookup_symbol(&self, session_id: &str, symbol: String) -> Result<SymbolLookupResult> {
+    pub async fn lookup_symbol(
+        &self,
+        session_id: &str,
+        symbol: String,
+    ) -> Result<SymbolLookupResult> {
         let session = self.get(session_id).await?;
         let sym = session.lookup_symbol(&symbol).await?;
         Ok(SymbolLookupResult { symbols: vec![sym] })
     }
 
-    pub async fn resolve_type(&self, session_id: &str, type_name: String) -> Result<TypeResolveResult> {
+    pub async fn resolve_type(
+        &self,
+        session_id: &str,
+        type_name: String,
+    ) -> Result<TypeResolveResult> {
         let session = self.get(session_id).await?;
         let t = session.resolve_type(&type_name).await?;
         Ok(TypeResolveResult { types: vec![t] })
     }
 
-    pub async fn disassemble(&self, session_id: &str, address: u64, count: Option<u32>) -> Result<DisassemblyResult> {
+    pub async fn disassemble(
+        &self,
+        session_id: &str,
+        address: u64,
+        count: Option<u32>,
+    ) -> Result<DisassemblyResult> {
         let session = self.get(session_id).await?;
         let (instructions, truncated) = session.disassemble(address, count).await?;
-        let end_address = instructions.last().map(|i| i.address + i.length as u64).unwrap_or(address);
+        let end_address = instructions
+            .last()
+            .map(|i| i.address + i.length as u64)
+            .unwrap_or(address);
         Ok(DisassemblyResult {
             instructions,
             start_address: address,
@@ -286,7 +474,11 @@ impl SessionManager {
         })
     }
 
-    pub async fn set_breakpoint(&self, session_id: &str, address: u64) -> Result<BreakpointSetResult> {
+    pub async fn set_breakpoint(
+        &self,
+        session_id: &str,
+        address: u64,
+    ) -> Result<BreakpointSetResult> {
         let session = self.get(session_id).await?;
         session.set_breakpoint(address).await
     }
@@ -315,17 +507,18 @@ impl SessionManager {
         Ok(HandleListResult { handles })
     }
 
-    pub async fn invoke_extension(&self, session_id: &str, command: String) -> Result<ExtensionResult> {
+    pub async fn invoke_extension(
+        &self,
+        session_id: &str,
+        command: String,
+    ) -> Result<ExtensionResult> {
         let session = self.get(session_id).await?;
         session.invoke_extension(&command).await
     }
 
     pub async fn etw_start(&self, session_id: &str, provider_name: &str) -> Result<String> {
-        // Confirm the session exists, then release the lock before touching ETW.
+        let _lifecycle = self.lifecycle.lock().await;
         self.get(session_id).await?;
-        // start_and_process spins up a real-time ETW session, which can block;
-        // run it off the async runtime like stop/destroy do, so it cannot stall
-        // other concurrent tool calls.
         let session_id = session_id.to_string();
         let provider_name = provider_name.to_string();
         tokio::task::spawn_blocking(move || etw::start_trace(&session_id, &provider_name))
@@ -336,8 +529,8 @@ impl SessionManager {
     }
 
     pub async fn etw_stop(&self, session_id: &str) -> Result<String> {
+        let _lifecycle = self.lifecycle.lock().await;
         self.get(session_id).await?;
-        // stop() flushes ETW buffers and can block; run off the async runtime.
         let session_id = session_id.to_string();
         tokio::task::spawn_blocking(move || etw::stop_trace(&session_id))
             .await

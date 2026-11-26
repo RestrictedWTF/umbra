@@ -4,12 +4,17 @@ members = [
     "crates/models",
     "crates/dbgeng",
     "crates/debugger",
+    "crates/native-backends",
     "crates/disassembler",
     "crates/extensions",
     "crates/etw",
     "crates/symbols",
     "crates/ttd",
     "crates/umbra",
+    "crates/static-backends",
+]
+exclude = [
+    "crates/static-backends/host/ida",
 ]
 resolver = "2"
 
@@ -33,6 +38,6 @@ windows = { version = "0.52", features = [
     "Win32_System_ProcessStatus",
     "implement",
 ] }
-rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", branch = "main" }
+rmcp = "=3.9.0"
 schemars = "1.2"
 pdb = "0.8"

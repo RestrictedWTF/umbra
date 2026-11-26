@@ -14,13 +14,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     session.attach_process(pid).await?;
     println!("Attached. Getting registers (fresh attach)...");
     let regs = session.get_registers().await?;
-    println!("Got {} registers, arch={}", regs.registers.len(), regs.architecture);
+    println!(
+        "Got {} registers, arch={}",
+        regs.registers.len(),
+        regs.architecture
+    );
 
     println!("Stepping...");
     session.step().await?;
     println!("Step returned. Getting registers after step...");
     let regs = session.get_registers().await?;
-    println!("Got {} registers after step, arch={}", regs.registers.len(), regs.architecture);
+    println!(
+        "Got {} registers after step, arch={}",
+        regs.registers.len(),
+        regs.architecture
+    );
 
     println!("Resuming...");
     session.resume().await?;
@@ -36,13 +44,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Getting registers after resume+break...");
     let regs = session.get_registers().await?;
-    println!("Got {} registers after resume+break, arch={}", regs.registers.len(), regs.architecture);
+    println!(
+        "Got {} registers after resume+break, arch={}",
+        regs.registers.len(),
+        regs.architecture
+    );
 
     println!("Stepping again...");
     session.step().await?;
     println!("Getting registers after second step...");
     let regs = session.get_registers().await?;
-    println!("Got {} registers after second step, arch={}", regs.registers.len(), regs.architecture);
+    println!(
+        "Got {} registers after second step, arch={}",
+        regs.registers.len(),
+        regs.architecture
+    );
 
     println!("Detaching...");
     session.detach().await?;

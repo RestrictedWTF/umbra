@@ -1,0 +1,6 @@
+EXPORTS
+    _gui_guiinit
+    _gui_sendmessage
+    _gui_translate_text
+    LoadLibraryCheckedA
+    LoadLibraryCheckedW

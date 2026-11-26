@@ -1,5 +1,5 @@
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use serde::{Serialize, Deserialize};
 
 #[derive(Error, Debug, Clone, Serialize, Deserialize)]
 pub enum DebugError {
@@ -26,18 +26,24 @@ pub type Result<T> = std::result::Result<T, DebugError>;
 #[cfg(target_os = "windows")]
 impl From<windows::core::Error> for DebugError {
     fn from(e: windows::core::Error) -> Self {
-        DebugError::Com { message: e.to_string() }
+        DebugError::Com {
+            message: e.to_string(),
+        }
     }
 }
 
 impl From<serde_json::Error> for DebugError {
     fn from(e: serde_json::Error) -> Self {
-        DebugError::InvalidParameter { message: e.to_string() }
+        DebugError::InvalidParameter {
+            message: e.to_string(),
+        }
     }
 }
 
 impl From<std::io::Error> for DebugError {
     fn from(e: std::io::Error) -> Self {
-        DebugError::Target { message: e.to_string() }
+        DebugError::Target {
+            message: e.to_string(),
+        }
     }
 }

@@ -1,18 +1,46 @@
 use models::Instruction;
 
-/// Target instruction-set architecture for decoding. Zydis only handles x86 and
-/// x86-64; there is deliberately no ARM variant, so an ARM64 target must be
-/// rejected by the caller rather than being silently mis-decoded as x86.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
     X86,
     X64,
 }
 
-/// Decode x86/x86-64 instructions from a byte slice using Zydis.
-///
-/// Returns decoded instructions, skipping any bytes that cannot be decoded. The
-/// `start_address` is the base instruction pointer used for address formatting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlFlow {
+    pub length: u8,
+    pub is_control_transfer: bool,
+}
+
+pub fn decode_control_flow(bytes: &[u8], arch: Arch) -> common::Result<ControlFlow> {
+    let decoder = match arch {
+        Arch::X64 => zydis::Decoder::new64(),
+        Arch::X86 => zydis::Decoder::new32(),
+    };
+    let instruction = decoder
+        .decode_first::<zydis::VisibleOperands>(bytes)
+        .map_err(|error| common::DebugError::InvalidParameter {
+            message: format!("Cannot decode the instruction at the requested address: {error:?}"),
+        })?
+        .ok_or_else(|| common::DebugError::InvalidParameter {
+            message: "No complete instruction at the requested address".into(),
+        })?;
+    use zydis::InstructionCategory;
+    Ok(ControlFlow {
+        length: instruction.length,
+        is_control_transfer: matches!(
+            instruction.meta.category,
+            InstructionCategory::CALL
+                | InstructionCategory::COND_BR
+                | InstructionCategory::UNCOND_BR
+                | InstructionCategory::RET
+                | InstructionCategory::SYSCALL
+                | InstructionCategory::SYSRET
+                | InstructionCategory::INTERRUPT
+        ),
+    })
+}
+
 pub fn decode_instructions(bytes: &[u8], start_address: u64, arch: Arch) -> Vec<Instruction> {
     let decoder = match arch {
         Arch::X64 => zydis::Decoder::new64(),
@@ -31,15 +59,8 @@ pub fn decode_instructions(bytes: &[u8], start_address: u64, arch: Arch) -> Vec<
                 let len = insn.length as usize;
                 let raw = &slice[..len];
 
-                // Take the mnemonic from Zydis' structured field, NOT from the
-                // first whitespace token of the formatted string: for prefixed
-                // instructions (rep/lock/bnd/...) the formatter emits the prefix
-                // first, which the old splitn() logic mistook for the mnemonic.
                 let mnem = insn.mnemonic.static_string().unwrap_or("???");
 
-                // Format for the operand text. On a formatter error, still emit
-                // the instruction (with an empty operand string) rather than
-                // leaving a silent gap in the listing for a range Zydis decoded.
                 let (mnemonic, operands) = match formatter.format(Some(ip), &insn) {
                     Ok(formatted) => split_mnemonic_operands(&formatted, mnem),
                     Err(_) => (mnem.to_string(), String::new()),
@@ -55,8 +76,6 @@ pub fn decode_instructions(bytes: &[u8], start_address: u64, arch: Arch) -> Vec<
                 offset += len;
             }
             _ => {
-                // Undecodable byte: skip it and keep going so we don't loop
-                // forever on invalid encodings.
                 offset += 1;
             }
         }
@@ -65,11 +84,6 @@ pub fn decode_instructions(bytes: &[u8], start_address: u64, arch: Arch) -> Vec<
     result
 }
 
-/// Split a formatted instruction into `(mnemonic, operands)` using the known
-/// structured mnemonic to locate the boundary. Any tokens before the mnemonic
-/// (instruction prefixes such as `rep`/`lock`) are kept with the mnemonic, so a
-/// `rep movsb` reports mnemonic `"rep movsb"` — never `"rep"` with the real
-/// opcode buried in the operands.
 fn split_mnemonic_operands(formatted: &str, mnem: &str) -> (String, String) {
     match formatted.find(mnem) {
         Some(pos) => {
@@ -83,8 +97,6 @@ fn split_mnemonic_operands(formatted: &str, mnem: &str) -> (String, String) {
             (mnemonic, after.to_string())
         }
         None => {
-            // Mnemonic token not present in the formatted text (unexpected):
-            // fall back to a whitespace split so we still return something.
             let mut parts = formatted.splitn(2, ' ');
             (
                 parts.next().unwrap_or(mnem).to_string(),
@@ -97,6 +109,54 @@ fn split_mnemonic_operands(formatted: &str, mnem: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_only_the_instruction_at_the_requested_address() {
+        assert_eq!(
+            decode_control_flow(&[0x90, 0xc3], Arch::X64).unwrap(),
+            ControlFlow {
+                length: 1,
+                is_control_transfer: false,
+            }
+        );
+        for bytes in [
+            &[0xe8, 0, 0, 0, 0][..],
+            &[0x74, 0][..],
+            &[0xc3][..],
+            &[0x0f, 0x05][..],
+        ] {
+            assert!(
+                decode_control_flow(bytes, Arch::X64)
+                    .unwrap()
+                    .is_control_transfer
+            );
+        }
+        assert_eq!(
+            decode_control_flow(&[0xf2, 0xe8, 0, 0, 0, 0], Arch::X64)
+                .unwrap()
+                .length,
+            6
+        );
+        assert!(decode_control_flow(&[], Arch::X64).is_err());
+        assert!(decode_control_flow(&[0x0f], Arch::X64).is_err());
+        assert!(decode_control_flow(&[0xf0, 0xc3, 0xeb, 0], Arch::X64).is_err());
+    }
+
+    #[test]
+    fn control_flow_decoding_uses_the_selected_execution_mode() {
+        assert_eq!(
+            decode_control_flow(&[0x40, 0x90], Arch::X86)
+                .unwrap()
+                .length,
+            1
+        );
+        assert_eq!(
+            decode_control_flow(&[0x40, 0x90], Arch::X64)
+                .unwrap()
+                .length,
+            2
+        );
+    }
 
     #[test]
     fn splits_plain_instruction() {
@@ -120,7 +180,6 @@ mod tests {
 
     #[test]
     fn decodes_real_instructions() {
-        // 48 01 d8 = add rax, rbx ; 90 = nop
         let insns = decode_instructions(&[0x48, 0x01, 0xd8, 0x90], 0x1000, Arch::X64);
         assert_eq!(insns.len(), 2);
         assert_eq!(insns[0].mnemonic, "add");
@@ -132,7 +191,6 @@ mod tests {
 
     #[test]
     fn prefixed_instruction_mnemonic_is_not_the_prefix() {
-        // F3 A4 = rep movsb — the regression: mnemonic used to come out as "rep".
         let insns = decode_instructions(&[0xf3, 0xa4], 0x2000, Arch::X64);
         assert_eq!(insns.len(), 1);
         assert!(insns[0].mnemonic.contains("movs"));

@@ -1,20 +1,11 @@
-//! Fast lowercase hex encoding for memory dumps.
-
 const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
 
-/// Lowercase-hex encode a byte slice.
-///
-/// This is a branchless table lookup into a preallocated buffer. The tight loop
-/// auto-vectorizes, unlike the per-byte `format!("{:02x}", b)` it replaces, which
-/// dominates the cost of large `debug_read_memory` responses (up to 256 KiB =
-/// half a million formatting calls).
 pub fn to_hex(bytes: &[u8]) -> String {
     let mut out = vec![0u8; bytes.len() * 2];
     for (i, &b) in bytes.iter().enumerate() {
         out[2 * i] = HEX_LUT[(b >> 4) as usize];
         out[2 * i + 1] = HEX_LUT[(b & 0x0f) as usize];
     }
-    // SAFETY: every byte written is an ASCII hex digit, so the buffer is UTF-8.
     unsafe { String::from_utf8_unchecked(out) }
 }
 

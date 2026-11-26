@@ -6,4 +6,4 @@ edition = "2021"
 [dependencies]
 common = { path = "../common" }
 models = { path = "../models" }
-windows = { workspace = true }
+windows = { workspace = true, features = ["Win32_System_LibraryLoader"] }

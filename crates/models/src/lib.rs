@@ -1,8 +1,11 @@
-use serde::{Serialize, Deserialize, Serializer, de::{self, Deserializer, Visitor}};
-use schemars::{JsonSchema, SchemaGenerator, Schema, json_schema};
+use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
+use serde::{
+    de::{self, Deserializer, Visitor},
+    Deserialize, Serialize, Serializer,
+};
 use std::{borrow::Cow, fmt};
 
-// === Session DTOs ===
+pub mod native;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionInfo {
@@ -23,8 +26,6 @@ pub struct AttachResult {
 pub struct SessionListResult {
     pub sessions: Vec<SessionInfo>,
 }
-
-// === Process / Thread DTOs ===
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProcessInfo {
@@ -62,12 +63,10 @@ pub struct ThreadListResult {
     pub threads: Vec<ThreadInfo>,
 }
 
-// === Register DTOs ===
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RegisterValue {
     pub name: String,
-    pub value: String, // hex-encoded raw bytes, e.g. "0xdeadbeef"
+    pub value: String,
     pub size: u32,
 }
 
@@ -77,8 +76,6 @@ pub struct RegisterState {
     pub registers: Vec<RegisterValue>,
 }
 
-// === Memory DTOs ===
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MemoryRegion {
     #[serde(with = "crate::hexfmt")]
@@ -87,7 +84,7 @@ pub struct MemoryRegion {
     pub size: usize,
     pub data: Vec<u8>,
     pub hex: String,
-    pub truncated: bool, // true if the read was capped at MAX_MEMORY_SIZE
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -98,8 +95,6 @@ pub struct MemoryWriteResult {
     pub bytes_written: usize,
     pub status: String,
 }
-
-// === Stack / Module DTOs ===
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct StackFrame {
@@ -147,8 +142,6 @@ pub struct ModuleListResult {
     pub modules: Vec<ModuleInfo>,
 }
 
-// === Breakpoint DTOs ===
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BreakpointInfo {
     pub id: u32,
@@ -156,10 +149,13 @@ pub struct BreakpointInfo {
     #[schemars(with = "String")]
     pub address: u64,
     pub enabled: bool,
-    /// Configured trigger pass count (the breakpoint fires on the Nth hit).
+    #[schemars(
+        description = "Configured trigger pass count (the breakpoint fires on the Nth hit)."
+    )]
     pub pass_count: u32,
-    /// Passes remaining before this breakpoint next triggers (dbgeng
-    /// `CurrentPassCount`). This is NOT a cumulative hit tally — it counts down.
+    #[schemars(
+        description = "Passes remaining before this breakpoint next triggers (dbgeng\n`CurrentPassCount`). This is NOT a cumulative hit tally — it counts down."
+    )]
     pub current_pass_count: u32,
     pub flags: u32,
 }
@@ -177,8 +173,6 @@ pub struct BreakpointSetResult {
     pub address: u64,
     pub status: String,
 }
-
-// === Symbol DTOs ===
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SymbolInfo {
@@ -217,8 +211,6 @@ pub struct TypeResolveResult {
     pub types: Vec<TypeInfo>,
 }
 
-// === Disassembly DTOs ===
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Instruction {
     #[serde(with = "crate::hexfmt")]
@@ -239,10 +231,8 @@ pub struct DisassemblyResult {
     #[serde(with = "crate::hexfmt")]
     #[schemars(with = "String")]
     pub end_address: u64,
-    pub truncated: bool, // true if read buffer was capped
+    pub truncated: bool,
 }
-
-// === Kernel DTOs ===
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DriverInfo {
@@ -277,15 +267,11 @@ pub struct HandleListResult {
     pub handles: Vec<HandleInfo>,
 }
 
-// === Extension DTOs ===
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ExtensionResult {
     pub output: String,
     pub success: bool,
 }
-
-// === ETW DTOs ===
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EtwEvent {
@@ -302,8 +288,6 @@ pub struct EtwResult {
     pub events: Vec<EtwEvent>,
     pub status: String,
 }
-
-// === TTD DTOs ===
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TtdPosition {
@@ -331,11 +315,6 @@ pub struct TtdOpenResult {
     pub status: String,
 }
 
-// === MCP Parameter DTOs ===
-
-/// An address value that can be supplied as either a JSON integer or a string.
-/// Strings may be decimal ("18446735296321093504") or hex with an optional
-/// "0x"/"0X" prefix ("0xfffff8045ae0ff80").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Address(pub u64);
 
@@ -350,9 +329,6 @@ impl Serialize for Address {
     where
         S: Serializer,
     {
-        // Symmetric with deserialization: emit a `0x`-prefixed hex string so a
-        // value parsed from a string round-trips out as a string, and so kernel
-        // pointers above 2^53 are never emitted as precision-lossy JSON numbers.
         serializer.serialize_str(&format!("0x{:x}", self.0))
     }
 }
@@ -411,27 +387,23 @@ fn parse_address(value: &str) -> Result<Address, String> {
     parse_u64_str(value).map(Address)
 }
 
-/// Parse a `u64` from a decimal string or a hex string with an optional
-/// `0x`/`0X` prefix. Shared by the `Address` type and the [`hexfmt`] helpers.
 fn parse_u64_str(value: &str) -> Result<u64, String> {
     let value = value.trim();
     if value.is_empty() {
         return Err("numeric string is empty".to_string());
     }
-    if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
         u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex value '{value}': {e}"))
     } else {
-        value.parse::<u64>().map_err(|e| format!("invalid decimal value '{value}': {e}"))
+        value
+            .parse::<u64>()
+            .map_err(|e| format!("invalid decimal value '{value}': {e}"))
     }
 }
 
-/// serde helpers that render `u64` address/pointer fields as `0x`-prefixed hex
-/// strings on the wire, and accept a hex string, a decimal string, or a JSON
-/// number on the way in. Response DTOs use this for every address-shaped field:
-/// a bare JSON number above 2^53 is silently rounded when a JS/TS MCP host
-/// re-parses the result, which for a debugger means reading or breakpointing the
-/// wrong address. The matching `#[schemars(with = "String")]` keeps the emitted
-/// JSON schema honest.
 pub mod hexfmt {
     use serde::de::{self, Deserializer, Visitor};
     use serde::Serializer;
@@ -462,7 +434,6 @@ pub mod hexfmt {
         d.deserialize_any(HexVisitor)
     }
 
-    /// Same encoding for `Option<u64>`: `null` stays null, otherwise a hex string.
     pub mod opt {
         use serde::de::Deserializer;
         use serde::{Deserialize, Serializer};
@@ -486,18 +457,15 @@ pub mod hexfmt {
             match opt {
                 None => Ok(None),
                 Some(HexOrNum::Num(n)) => Ok(Some(n)),
-                Some(HexOrNum::Str(s)) => {
-                    super::super::parse_u64_str(&s).map(Some).map_err(serde::de::Error::custom)
-                }
+                Some(HexOrNum::Str(s)) => super::super::parse_u64_str(&s)
+                    .map(Some)
+                    .map_err(serde::de::Error::custom),
             }
         }
     }
 }
 
-/// Deserialize a byte buffer from EITHER a JSON array of bytes (`[144, 195]`) or
-/// a hex string (`"0x90c3"`, `"90 c3"`), so callers are not forced to hand-build
-/// decimal byte arrays for `debug_write_memory`.
-fn bytes_flexible<'de, D>(d: D) -> Result<Vec<u8>, D::Error>
+pub fn bytes_flexible<'de, D>(d: D) -> Result<Vec<u8>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -511,10 +479,20 @@ where
         BytesOrHex::Bytes(b) => Ok(b),
         BytesOrHex::Hex(s) => {
             let s = s.trim();
-            let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+            let s = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .unwrap_or(s);
             let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+            if !compact.is_ascii() {
+                return Err(de::Error::custom(
+                    "hex byte string must contain ASCII hexadecimal digits",
+                ));
+            }
             if compact.len() % 2 != 0 {
-                return Err(de::Error::custom("hex byte string must have an even number of digits"));
+                return Err(de::Error::custom(
+                    "hex byte string must have an even number of digits",
+                ));
             }
             (0..compact.len())
                 .step_by(2)
@@ -573,8 +551,9 @@ pub struct MemoryReadParams {
 pub struct MemoryWriteParams {
     pub session_id: String,
     pub address: Address,
-    /// Bytes to write. Accepts either a JSON array of byte values
-    /// (`[144, 195]`) or a hex string (`"0x90c3"` / `"90 c3"`).
+    #[schemars(
+        description = "Bytes to write. Accepts either a JSON array of byte values\n(`[144, 195]`) or a hex string (`\"0x90c3\"` / `\"90 c3\"`)."
+    )]
     #[serde(deserialize_with = "crate::bytes_flexible")]
     pub data: Vec<u8>,
 }
@@ -655,6 +634,18 @@ mod tests {
     use super::Address;
     use serde_json;
 
+    #[test]
+    fn schema_retains_parameter_and_breakpoint_descriptions() {
+        let breakpoint = schemars::schema_for!(super::BreakpointInfo).to_value();
+        assert_eq!(
+            breakpoint["properties"]["pass_count"]["description"],
+            "Configured trigger pass count (the breakpoint fires on the Nth hit)."
+        );
+        assert_eq!(breakpoint["properties"]["current_pass_count"]["description"], "Passes remaining before this breakpoint next triggers (dbgeng\n`CurrentPassCount`). This is NOT a cumulative hit tally — it counts down.");
+        let write = schemars::schema_for!(super::MemoryWriteParams).to_value();
+        assert_eq!(write["properties"]["data"]["description"], "Bytes to write. Accepts either a JSON array of byte values\n(`[144, 195]`) or a hex string (`\"0x90c3\"` / `\"90 c3\"`).");
+    }
+
     fn parse(s: &str) -> serde_json::Result<Address> {
         serde_json::from_str(s)
     }
@@ -666,7 +657,10 @@ mod tests {
 
     #[test]
     fn address_accepts_hex_string() {
-        assert_eq!(parse("\"0xfffff8045ae0ff80\"").unwrap().0, 0xfffff8045ae0ff80);
+        assert_eq!(
+            parse("\"0xfffff8045ae0ff80\"").unwrap().0,
+            0xfffff8045ae0ff80
+        );
     }
 
     #[test]
@@ -676,7 +670,10 @@ mod tests {
 
     #[test]
     fn address_accepts_decimal_string() {
-        assert_eq!(parse("\"18446735296321093504\"").unwrap().0, 0xfffff8045ae0ff80);
+        assert_eq!(
+            parse("\"18446735296321093504\"").unwrap().0,
+            0xfffff8045ae0ff80
+        );
     }
 
     #[test]
@@ -701,14 +698,20 @@ mod tests {
 
     #[test]
     fn address_serializes_as_hex_string() {
-        // Symmetric with input, and precision-safe for values above 2^53.
-        assert_eq!(serde_json::to_value(Address(0xdeadbeef)).unwrap(), serde_json::json!("0xdeadbeef"));
+        assert_eq!(
+            serde_json::to_value(Address(0xdeadbeef)).unwrap(),
+            serde_json::json!("0xdeadbeef")
+        );
     }
 
     #[test]
     fn large_pointer_fields_round_trip_as_hex_strings() {
-        let addr = 0xfffff8045ae0ff80u64; // > 2^53
-        let r = super::MemoryWriteResult { address: addr, bytes_written: 4, status: "ok".to_string() };
+        let addr = 0xfffff8045ae0ff80u64;
+        let r = super::MemoryWriteResult {
+            address: addr,
+            bytes_written: 4,
+            status: "ok".to_string(),
+        };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["address"], serde_json::json!("0xfffff8045ae0ff80"));
         let back: super::MemoryWriteResult = serde_json::from_value(v).unwrap();
@@ -718,8 +721,12 @@ mod tests {
     #[test]
     fn optional_pointer_fields_serialize_as_hex_or_null() {
         let t = super::ThreadInfo {
-            tid: 1, pid: Some(4), teb: Some(0xfffff80012340000), start_address: None,
-            state: "unknown".to_string(), priority: None,
+            tid: 1,
+            pid: Some(4),
+            teb: Some(0xfffff80012340000),
+            start_address: None,
+            state: "unknown".to_string(),
+            priority: None,
         };
         let v = serde_json::to_value(&t).unwrap();
         assert_eq!(v["teb"], serde_json::json!("0xfffff80012340000"));
@@ -729,13 +736,24 @@ mod tests {
     #[test]
     fn write_data_accepts_hex_string_or_byte_array() {
         let a: super::MemoryWriteParams =
-            serde_json::from_str(r#"{"session_id":"s","address":"0x1000","data":"0x90c3"}"#).unwrap();
+            serde_json::from_str(r#"{"session_id":"s","address":"0x1000","data":"0x90c3"}"#)
+                .unwrap();
         assert_eq!(a.data, vec![0x90, 0xc3]);
         let b: super::MemoryWriteParams =
-            serde_json::from_str(r#"{"session_id":"s","address":"0x1000","data":"90 c3"}"#).unwrap();
+            serde_json::from_str(r#"{"session_id":"s","address":"0x1000","data":"90 c3"}"#)
+                .unwrap();
         assert_eq!(b.data, vec![0x90, 0xc3]);
         let c: super::MemoryWriteParams =
-            serde_json::from_str(r#"{"session_id":"s","address":"0x1000","data":[144,195]}"#).unwrap();
+            serde_json::from_str(r#"{"session_id":"s","address":"0x1000","data":[144,195]}"#)
+                .unwrap();
         assert_eq!(c.data, vec![144, 195]);
+    }
+
+    #[test]
+    fn write_data_rejects_non_ascii_without_panicking() {
+        for data in ["aéb", "😀", "0xéé", "abc", "gg"] {
+            let input = serde_json::json!({"session_id":"s","address":"0x1000","data":data});
+            assert!(serde_json::from_value::<super::MemoryWriteParams>(input).is_err());
+        }
     }
 }

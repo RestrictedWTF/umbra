@@ -1,19 +1,10 @@
 use common::{DebugError, Result};
-use models::{TypeInfo, TypeField};
+use models::{TypeField, TypeInfo};
+use pdb::FallibleIterator;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
-use pdb::FallibleIterator;
 
-/// Open a PDB file and resolve type information by name.
-/// Returns type size, type_id, and field offsets for UDT/class/struct/union/enum
-/// types.
-///
-/// This is an offline parser; it does not require a live debugging session.
-///
-/// MSVC PDBs emit a *forward-reference* stub (size 0, no fields) for a type
-/// before its real definition; those stubs are skipped so callers get the real
-/// layout rather than a plausible-looking empty one.
 pub fn resolve_type_from_pdb(pdb_path: &str, type_name: &str) -> Result<TypeInfo> {
     let path = Path::new(pdb_path);
     if !path.exists() {
@@ -30,9 +21,11 @@ pub fn resolve_type_from_pdb(pdb_path: &str, type_name: &str) -> Result<TypeInfo
         message: format!("Failed to parse PDB: {}", e),
     })?;
 
-    let type_information = pdb.type_information().map_err(|e| DebugError::InvalidParameter {
-        message: format!("Failed to read PDB type information: {}", e),
-    })?;
+    let type_information = pdb
+        .type_information()
+        .map_err(|e| DebugError::InvalidParameter {
+            message: format!("Failed to read PDB type information: {}", e),
+        })?;
 
     let mut type_finder = type_information.finder();
 
@@ -44,8 +37,7 @@ pub fn resolve_type_from_pdb(pdb_path: &str, type_name: &str) -> Result<TypeInfo
 
         match typ.parse() {
             Ok(pdb::TypeData::Class(class))
-                if class.name.to_string() == type_name
-                    && !class.properties.forward_reference() =>
+                if class.name.to_string() == type_name && !class.properties.forward_reference() =>
             {
                 let fields = match class.fields {
                     Some(idx) => extract_fields(idx, &type_finder),
@@ -59,8 +51,7 @@ pub fn resolve_type_from_pdb(pdb_path: &str, type_name: &str) -> Result<TypeInfo
                 });
             }
             Ok(pdb::TypeData::Union(union))
-                if union.name.to_string() == type_name
-                    && !union.properties.forward_reference() =>
+                if union.name.to_string() == type_name && !union.properties.forward_reference() =>
             {
                 let fields = extract_fields(union.fields, &type_finder);
                 return Ok(TypeInfo {
@@ -71,8 +62,7 @@ pub fn resolve_type_from_pdb(pdb_path: &str, type_name: &str) -> Result<TypeInfo
                 });
             }
             Ok(pdb::TypeData::Enumeration(enm))
-                if enm.name.to_string() == type_name
-                    && !enm.properties.forward_reference() =>
+                if enm.name.to_string() == type_name && !enm.properties.forward_reference() =>
             {
                 let size = type_size_from_index(enm.underlying_type, &type_finder);
                 let fields = extract_enum_variants(enm.fields, &type_finder);
@@ -92,8 +82,6 @@ pub fn resolve_type_from_pdb(pdb_path: &str, type_name: &str) -> Result<TypeInfo
     })
 }
 
-/// Walk a `LF_FIELDLIST` and extract its data members as `TypeField`s. Shared by
-/// class/struct and union resolution (a union's members all sit at offset 0).
 fn extract_fields(fields_index: pdb::TypeIndex, finder: &pdb::TypeFinder) -> Vec<TypeField> {
     let mut fields = Vec::new();
     if let Ok(field_type) = finder.find(fields_index) {
@@ -113,10 +101,6 @@ fn extract_fields(fields_index: pdb::TypeIndex, finder: &pdb::TypeFinder) -> Vec
     fields
 }
 
-/// Walk a `LF_FIELDLIST` and extract enumeration constants. Enum variants are
-/// name/value pairs rather than offset-addressable members, so the constant's
-/// integer value is surfaced in `type_name` (as a decimal) and `offset`/`size`
-/// are 0.
 fn extract_enum_variants(fields_index: pdb::TypeIndex, finder: &pdb::TypeFinder) -> Vec<TypeField> {
     let mut fields = Vec::new();
     if let Ok(field_type) = finder.find(fields_index) {
@@ -136,7 +120,6 @@ fn extract_enum_variants(fields_index: pdb::TypeIndex, finder: &pdb::TypeFinder)
     fields
 }
 
-/// Get a human-readable type name for a TypeIndex.
 fn type_name_from_index(index: pdb::TypeIndex, finder: &pdb::TypeFinder) -> String {
     match finder.find(index) {
         Ok(t) => match t.parse() {
@@ -158,7 +141,6 @@ fn type_name_from_index(index: pdb::TypeIndex, finder: &pdb::TypeFinder) -> Stri
             Ok(pdb::TypeData::Class(c)) => c.name.to_string().into(),
             Ok(pdb::TypeData::Union(u)) => u.name.to_string().into(),
             Ok(pdb::TypeData::Enumeration(e)) => e.name.to_string().into(),
-            // const/volatile modifier: name the underlying type with a qualifier.
             Ok(pdb::TypeData::Modifier(m)) => {
                 let inner = type_name_from_index(m.underlying_type, finder);
                 if m.constant {
@@ -175,9 +157,6 @@ fn type_name_from_index(index: pdb::TypeIndex, finder: &pdb::TypeFinder) -> Stri
     }
 }
 
-/// Number of elements in an array, derived from its total byte size and the
-/// element size. `pdb` stores dimensions as byte sizes with the top dimension
-/// holding the aggregate, so the last dimension is the total size in bytes.
 fn array_element_count(arr: &pdb::ArrayType, finder: &pdb::TypeFinder) -> Option<u64> {
     let total = arr.dimensions.last().copied()? as u64;
     let elem = type_size_from_index(arr.element_type, finder);
@@ -188,20 +167,15 @@ fn array_element_count(arr: &pdb::ArrayType, finder: &pdb::TypeFinder) -> Option
     }
 }
 
-/// Get the size of a type in bytes given its TypeIndex.
 fn type_size_from_index(index: pdb::TypeIndex, finder: &pdb::TypeFinder) -> u64 {
     match finder.find(index) {
         Ok(t) => match t.parse() {
             Ok(pdb::TypeData::Primitive(p)) => primitive_type_size(&p),
             Ok(pdb::TypeData::Pointer(_)) => 8,
-            // `dimensions` are byte sizes with the top dimension holding the
-            // aggregate total, so the last element IS the array's byte size.
-            // Multiplying by the element size (the old behaviour) double-counted.
             Ok(pdb::TypeData::Array(arr)) => arr.dimensions.last().copied().unwrap_or(0) as u64,
             Ok(pdb::TypeData::Class(c)) => c.size,
             Ok(pdb::TypeData::Union(u)) => u.size,
             Ok(pdb::TypeData::Enumeration(e)) => type_size_from_index(e.underlying_type, finder),
-            // const/volatile modifiers do not change size — recurse.
             Ok(pdb::TypeData::Modifier(m)) => type_size_from_index(m.underlying_type, finder),
             _ => 0,
         },
@@ -209,7 +183,6 @@ fn type_size_from_index(index: pdb::TypeIndex, finder: &pdb::TypeFinder) -> u64 
     }
 }
 
-/// Size in bytes of a pointer with the given indirection.
 fn indirection_size(ind: pdb::Indirection) -> u64 {
     match ind {
         pdb::Indirection::Near16 | pdb::Indirection::Far16 | pdb::Indirection::Huge16 => 2,
@@ -219,22 +192,41 @@ fn indirection_size(ind: pdb::Indirection) -> u64 {
     }
 }
 
-/// Size in bytes of a primitive kind (ignoring pointer indirection).
 fn primitive_kind_size(kind: pdb::PrimitiveKind) -> u64 {
     match kind {
         pdb::PrimitiveKind::Void => 0,
-        pdb::PrimitiveKind::Char | pdb::PrimitiveKind::UChar | pdb::PrimitiveKind::I8 | pdb::PrimitiveKind::U8 | pdb::PrimitiveKind::Bool8 => 1,
-        pdb::PrimitiveKind::WChar | pdb::PrimitiveKind::RChar16 | pdb::PrimitiveKind::I16 | pdb::PrimitiveKind::U16 | pdb::PrimitiveKind::Bool16 | pdb::PrimitiveKind::Short | pdb::PrimitiveKind::UShort | pdb::PrimitiveKind::HRESULT => 2,
-        pdb::PrimitiveKind::I32 | pdb::PrimitiveKind::U32 | pdb::PrimitiveKind::Bool32 | pdb::PrimitiveKind::Long | pdb::PrimitiveKind::ULong | pdb::PrimitiveKind::RChar32 | pdb::PrimitiveKind::F32 => 4,
-        pdb::PrimitiveKind::I64 | pdb::PrimitiveKind::U64 | pdb::PrimitiveKind::Quad | pdb::PrimitiveKind::UQuad | pdb::PrimitiveKind::F64 | pdb::PrimitiveKind::F128 | pdb::PrimitiveKind::F48 | pdb::PrimitiveKind::F80 => 8,
+        pdb::PrimitiveKind::Char
+        | pdb::PrimitiveKind::UChar
+        | pdb::PrimitiveKind::I8
+        | pdb::PrimitiveKind::U8
+        | pdb::PrimitiveKind::Bool8 => 1,
+        pdb::PrimitiveKind::WChar
+        | pdb::PrimitiveKind::RChar16
+        | pdb::PrimitiveKind::I16
+        | pdb::PrimitiveKind::U16
+        | pdb::PrimitiveKind::Bool16
+        | pdb::PrimitiveKind::Short
+        | pdb::PrimitiveKind::UShort
+        | pdb::PrimitiveKind::HRESULT => 2,
+        pdb::PrimitiveKind::I32
+        | pdb::PrimitiveKind::U32
+        | pdb::PrimitiveKind::Bool32
+        | pdb::PrimitiveKind::Long
+        | pdb::PrimitiveKind::ULong
+        | pdb::PrimitiveKind::RChar32
+        | pdb::PrimitiveKind::F32 => 4,
+        pdb::PrimitiveKind::I64
+        | pdb::PrimitiveKind::U64
+        | pdb::PrimitiveKind::Quad
+        | pdb::PrimitiveKind::UQuad
+        | pdb::PrimitiveKind::F64
+        | pdb::PrimitiveKind::F128
+        | pdb::PrimitiveKind::F48
+        | pdb::PrimitiveKind::F80 => 8,
         _ => 8,
     }
 }
 
-/// Size of a primitive type in bytes. A primitive with pointer indirection
-/// (MSVC encodes `void*`/`char*`/`PVOID` this way) is pointer-sized, NOT the
-/// size of the pointee — the old code returned the pointee size (e.g. `void*`
-/// -> 0, `char*` -> 1), silently corrupting struct layouts.
 fn primitive_type_size(primitive: &pdb::PrimitiveType) -> u64 {
     match primitive.indirection {
         Some(ind) => indirection_size(ind),
@@ -242,9 +234,6 @@ fn primitive_type_size(primitive: &pdb::PrimitiveType) -> u64 {
     }
 }
 
-/// List all named types in a PDB file. Names are de-duplicated (MSVC emits a
-/// forward-reference stub plus the real definition under the same name), so each
-/// type appears once, sorted.
 pub fn list_types_in_pdb(pdb_path: &str) -> Result<Vec<String>> {
     let path = Path::new(pdb_path);
     if !path.exists() {
@@ -261,9 +250,11 @@ pub fn list_types_in_pdb(pdb_path: &str) -> Result<Vec<String>> {
         message: format!("Failed to parse PDB: {}", e),
     })?;
 
-    let type_information = pdb.type_information().map_err(|e| DebugError::InvalidParameter {
-        message: format!("Failed to read PDB type information: {}", e),
-    })?;
+    let type_information = pdb
+        .type_information()
+        .map_err(|e| DebugError::InvalidParameter {
+            message: format!("Failed to read PDB type information: {}", e),
+        })?;
 
     let mut types: BTreeSet<String> = BTreeSet::new();
     let mut iter = type_information.iter();
@@ -271,9 +262,15 @@ pub fn list_types_in_pdb(pdb_path: &str) -> Result<Vec<String>> {
         message: format!("PDB type iteration error: {}", e),
     })? {
         match typ.parse() {
-            Ok(pdb::TypeData::Class(c)) => { types.insert(c.name.to_string().into()); }
-            Ok(pdb::TypeData::Union(u)) => { types.insert(u.name.to_string().into()); }
-            Ok(pdb::TypeData::Enumeration(e)) => { types.insert(e.name.to_string().into()); }
+            Ok(pdb::TypeData::Class(c)) => {
+                types.insert(c.name.to_string().into());
+            }
+            Ok(pdb::TypeData::Union(u)) => {
+                types.insert(u.name.to_string().into());
+            }
+            Ok(pdb::TypeData::Enumeration(e)) => {
+                types.insert(e.name.to_string().into());
+            }
             _ => {}
         }
     }
@@ -288,21 +285,38 @@ mod tests {
 
     #[test]
     fn pointer_primitives_are_pointer_sized() {
-        // The bug: void*/char* reported the pointee size (0/1) instead of 8.
-        let void_ptr = PrimitiveType { kind: PrimitiveKind::Void, indirection: Some(Indirection::Near64) };
-        let char_ptr = PrimitiveType { kind: PrimitiveKind::Char, indirection: Some(Indirection::Near64) };
+        let void_ptr = PrimitiveType {
+            kind: PrimitiveKind::Void,
+            indirection: Some(Indirection::Near64),
+        };
+        let char_ptr = PrimitiveType {
+            kind: PrimitiveKind::Char,
+            indirection: Some(Indirection::Near64),
+        };
         assert_eq!(primitive_type_size(&void_ptr), 8);
         assert_eq!(primitive_type_size(&char_ptr), 8);
 
-        let void_ptr32 = PrimitiveType { kind: PrimitiveKind::Void, indirection: Some(Indirection::Near32) };
+        let void_ptr32 = PrimitiveType {
+            kind: PrimitiveKind::Void,
+            indirection: Some(Indirection::Near32),
+        };
         assert_eq!(primitive_type_size(&void_ptr32), 4);
     }
 
     #[test]
     fn non_pointer_primitives_keep_their_size() {
-        let i32v = PrimitiveType { kind: PrimitiveKind::I32, indirection: None };
-        let u64v = PrimitiveType { kind: PrimitiveKind::U64, indirection: None };
-        let void = PrimitiveType { kind: PrimitiveKind::Void, indirection: None };
+        let i32v = PrimitiveType {
+            kind: PrimitiveKind::I32,
+            indirection: None,
+        };
+        let u64v = PrimitiveType {
+            kind: PrimitiveKind::U64,
+            indirection: None,
+        };
+        let void = PrimitiveType {
+            kind: PrimitiveKind::Void,
+            indirection: None,
+        };
         assert_eq!(primitive_type_size(&i32v), 4);
         assert_eq!(primitive_type_size(&u64v), 8);
         assert_eq!(primitive_type_size(&void), 0);

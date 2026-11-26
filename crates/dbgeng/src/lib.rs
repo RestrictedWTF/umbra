@@ -1,5 +1,5 @@
-pub mod com;
 pub mod client;
+pub mod com;
 pub mod control;
 pub mod data;
 pub mod registers;
@@ -13,3 +13,4 @@ pub use data::DebugDataSpaces;
 pub use registers::DebugRegisters;
 pub use symbols::DebugSymbols;
 pub use system::DebugSystemObjects;
+mod native;

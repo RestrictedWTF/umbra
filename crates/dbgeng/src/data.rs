@@ -1,5 +1,5 @@
-use windows::Win32::System::Diagnostics::Debug::Extensions::IDebugDataSpaces;
 use common::{DebugError, Result};
+use windows::Win32::System::Diagnostics::Debug::Extensions::IDebugDataSpaces;
 
 pub struct DebugDataSpaces(pub IDebugDataSpaces);
 
@@ -25,7 +25,6 @@ impl DebugDataSpaces {
         }
     }
 
-    /// Read exactly `N` bytes at `address`, erroring on a short read.
     fn read_exact<const N: usize>(&self, address: u64) -> Result<[u8; N]> {
         let mut buf = [0u8; N];
         let read = self.read_virtual(address, &mut buf)?;

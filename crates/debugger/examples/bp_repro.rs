@@ -12,7 +12,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Attached.");
 
     let regs = session.get_registers().await?;
-    let rip = regs.registers.iter().find(|r| r.name == "rip").map(|r| u64::from_str_radix(&r.value[2..], 16)).transpose()?;
+    let rip = regs
+        .registers
+        .iter()
+        .find(|r| r.name == "rip")
+        .map(|r| u64::from_str_radix(&r.value[2..], 16))
+        .transpose()?;
     println!("RIP = {:?}", rip);
 
     if let Some(addr) = rip {
