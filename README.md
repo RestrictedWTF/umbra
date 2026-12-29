@@ -5,6 +5,7 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#first-request">First request</a> ·
   <a href="#catalogue">Catalogue</a> ·
+  <a href="#complete-tool-list">Tool list</a> ·
   <a href="#development">Development</a>
 </p>
 
@@ -67,7 +68,7 @@ Get-FileHash .\target\release\umbra.exe -Algorithm SHA256
 
 ## Catalogue
 
-The client only needs three tool names. Umbra returns the detailed schema when the client selects an operation.
+Start with these three MCP tools. A lookup that resolves to one operation returns its argument schema and dispatcher.
 
 | Tool | Purpose |
 | --- | --- |
@@ -86,6 +87,109 @@ Try these calls to `umbra_help`.
 | `{"id":"static.nativeaot.types"}` | The schema for browsing NativeAOT types |
 
 Use the returned `dispatcher` and fully qualified `id`. Keep the same server process alive for related calls. A session ID belongs to the process that opened it, and becomes invalid after a restart.
+
+## Complete tool list
+
+### MCP tools
+
+The server advertises **13 MCP tools** through `tools/list`. The first three give clients access to the entire catalogue. The other ten support clients that use the original interfaces.
+
+| Interface | MCP tool names |
+| --- | --- |
+| Catalogue | `umbra_help`, `umbra_read`, `umbra_call` |
+| Native debugging | `native_help`, `native_call` |
+| Event Tracing for Windows | `etw_start`, `etw_events`, `etw_stop` |
+| Time Travel Debugging | `ttd_open`, `ttd_seek`, `ttd_close` |
+| PDB symbols | `pdb_list_types`, `pdb_resolve_type` |
+
+### Catalogue tools
+
+Umbra groups **444 operations** into **56 tools** across **13 categories**. Combine a category and tool name to get the tool ID. For example, `static` and `binary` form `static.binary`. An operation adds one more part, as in `static.binary.inspect`.
+
+| Category | Tools | Operations |
+| --- | --- | ---: |
+| `native` | `dbgeng`, `gdb`, `lldb`, `x64dbg` | 159 |
+| `static` | `binary`, `binja`, `binwalk`, `capa`, `capstone`, `die`, `floss`, `ghidra`, `iced`, `ida`, `ilspy`, `lief`, `nativeaot`, `pefile`, `yara`, `yaxpeax`, `zydis` | 115 |
+| `symbols` | `dia`, `llvm_pdb`, `pdb` | 15 |
+| `instrumentation` | `dynamorio`, `etw`, `frida`, `procmon`, `qbdi` | 32 |
+| `replay` | `ttd` | 3 |
+| `unity` | `assetripper`, `cpp2il`, `il2cpp`, `il2cpp_dumper_rs`, `il2cppdumper` | 25 |
+| `android` | `apktool`, `jadx` | 8 |
+| `comparison` | `bindiff`, `binexport`, `diaphora` | 9 |
+| `emulation` | `angr`, `qiling`, `speakeasy`, `triton`, `unicorn` | 22 |
+| `forensics` | `memprocfs`, `volatility` | 9 |
+| `network` | `mitmproxy`, `tshark` | 14 |
+| `fuzzing` | `aflpp`, `cape`, `winafl` | 17 |
+| `solver` | `algebra`, `mba`, `sat`, `smt` | 16 |
+
+<details>
+<summary><strong>All 56 tool IDs, descriptions and operation counts</strong></summary>
+
+The Read and Call columns count operations routed through `umbra_read` and `umbra_call`, respectively. The catalogue lists integrations even when their optional runtimes are missing.
+
+| Tool ID | What it covers | Read | Call |
+| --- | --- | ---: | ---: |
+| `native.dbgeng` | Windows debugging with Microsoft DbgEng | 19 | 28 |
+| `native.gdb` | GDB sessions through the machine interface | 14 | 25 |
+| `native.lldb` | LLDB sessions through the Debug Adapter Protocol | 14 | 24 |
+| `native.x64dbg` | Headless x64dbg sessions | 14 | 21 |
+| `static.binary` | PE, ELF and Mach-O headers, sections, imports, exports and hashes | 8 | 0 |
+| `static.binja` | Binary Ninja analysis, intermediate languages and cross-references | 11 | 5 |
+| `static.binwalk` | Binwalk file signatures and embedded container contents | 1 | 1 |
+| `static.capa` | FLARE capa capability reports | 1 | 0 |
+| `static.capstone` | Capstone disassembly across multiple CPU architectures | 2 | 0 |
+| `static.die` | Detect It Easy compiler, linker and file format identification | 2 | 0 |
+| `static.floss` | FLARE FLOSS string extraction | 1 | 0 |
+| `static.ghidra` | Ghidra projects, decompiled C and cross-references | 11 | 5 |
+| `static.iced` | x86 instruction semantics, flags and register usage | 3 | 0 |
+| `static.ida` | IDA databases, disassembly, decompilation and annotations | 28 | 9 |
+| `static.ilspy` | Managed .NET metadata, C# and IL with ILSpy | 3 | 0 |
+| `static.lief` | LIEF binary metadata, symbols and file editing | 2 | 1 |
+| `static.nativeaot` | .NET NativeAOT types, method signatures and string literals | 10 | 4 |
+| `static.pefile` | Windows PE resources, version data and debug directories | 2 | 0 |
+| `static.yara` | YARA-X rule matching | 1 | 0 |
+| `static.yaxpeax` | x86 instruction decoding and operand information | 2 | 0 |
+| `static.zydis` | Embedded x86 and x64 disassembly from bytes or sections | 2 | 0 |
+| `symbols.dia` | Microsoft DIA symbol lookup and source locations | 5 | 0 |
+| `symbols.llvm_pdb` | LLVM PDB streams, class layouts and padding | 3 | 1 |
+| `symbols.pdb` | Built-in PDB modules, symbols and types | 6 | 0 |
+| `instrumentation.dynamorio` | DynamoRIO instrumentation sessions | 1 | 3 |
+| `instrumentation.etw` | Event Tracing for Windows providers and events | 1 | 3 |
+| `instrumentation.frida` | Frida sessions and event streams | 6 | 8 |
+| `instrumentation.procmon` | Process Monitor traces and event logs | 2 | 4 |
+| `instrumentation.qbdi` | QBDI instruction tracing | 1 | 3 |
+| `replay.ttd` | Time Travel Debugging trace navigation | 0 | 3 |
+| `unity.assetripper` | Unity bundle inspection and AssetRipper exports | 2 | 1 |
+| `unity.cpp2il` | Cpp2IL output and metadata headers | 2 | 1 |
+| `unity.il2cpp` | Built-in IL2CPP assembly, type, method and literal queries | 9 | 4 |
+| `unity.il2cpp_dumper_rs` | Rust il2cpp-dumper-rs output and queries | 2 | 1 |
+| `unity.il2cppdumper` | Il2CppDumper output and queries | 2 | 1 |
+| `android.apktool` | Apktool resources, manifests and APK builds | 2 | 2 |
+| `android.jadx` | JADX source views and APK, DEX and JAR inspection | 3 | 1 |
+| `comparison.bindiff` | BinDiff function and basic block comparisons | 2 | 1 |
+| `comparison.binexport` | BinExport2 files, call graphs and control-flow graphs | 2 | 1 |
+| `comparison.diaphora` | Diaphora database comparisons and results | 1 | 2 |
+| `emulation.angr` | angr program analysis | 3 | 0 |
+| `emulation.qiling` | Qiling application emulation | 2 | 0 |
+| `emulation.speakeasy` | Speakeasy Windows emulation | 2 | 0 |
+| `emulation.triton` | Triton instruction analysis | 2 | 0 |
+| `emulation.unicorn` | Unicorn CPU emulation sessions | 3 | 10 |
+| `forensics.memprocfs` | MemProcFS memory images, processes and modules | 6 | 0 |
+| `forensics.volatility` | Volatility 3 memory image reports | 3 | 0 |
+| `network.mitmproxy` | mitmproxy HTTP flows and HAR files | 4 | 3 |
+| `network.tshark` | TShark packet captures and streams | 5 | 2 |
+| `fuzzing.aflpp` | AFL++ integration | 2 | 3 |
+| `fuzzing.cape` | CAPE sandbox reports | 5 | 2 |
+| `fuzzing.winafl` | WinAFL integration | 2 | 3 |
+| `solver.algebra` | Linear algebra, polynomial and number theory operations | 6 | 0 |
+| `solver.mba` | Mixed Boolean-arithmetic expressions | 3 | 0 |
+| `solver.sat` | SAT, MaxSAT and constraint programming | 4 | 0 |
+| `solver.smt` | SMT constraints and optimization | 3 | 0 |
+| **Total** | **444 operations** | **258** | **186** |
+
+</details>
+
+To check your installed version, call `umbra_help` with `{"limit":60}`. If `next_offset` is present and non-null, pass it as `offset` on the next call. Use `{"tool":"static.binary"}` to list that tool’s operations.
 
 ## What can I work with?
 
