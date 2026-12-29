@@ -1,4 +1,4 @@
-![Umbra — a local MCP server for debugging and binary analysis](banner.png)
+![Umbra — a local MCP server for debugging and binary analysis](banner.webp)
 
 <p align="center">
   <strong>Windows x64 · Rust · Model Context Protocol · stdio</strong><br>
