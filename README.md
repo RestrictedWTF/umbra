@@ -1,4 +1,4 @@
-![Umbra — a modular Windows debugging platform](https://raw.githubusercontent.com/RestrictedWTF/umbra/6bf92ce944556041db9a18daaee0a34c6b50e24c/banner.png)
+![Umbra — a local MCP server for debugging and binary analysis](banner.png)
 
 <p align="center">
   <strong>Windows x64 · Rust · Model Context Protocol · stdio</strong><br>
