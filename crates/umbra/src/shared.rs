@@ -45,8 +45,12 @@ pub(crate) async fn etw_stop(manager: &SessionManager, session_id: &str) -> Resu
     manager.etw_stop(session_id).await
 }
 
-pub(crate) async fn etw_events(manager: &SessionManager, session_id: &str) -> Result<EtwResult> {
-    manager.etw_events(session_id).await
+pub(crate) async fn etw_events(
+    manager: &SessionManager,
+    session_id: &str,
+    limit: Option<usize>,
+) -> Result<EtwResult> {
+    manager.etw_events(session_id, limit).await
 }
 
 pub(crate) async fn ttd_open(

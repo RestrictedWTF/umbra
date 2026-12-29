@@ -23,6 +23,10 @@ pub struct RuntimeConfig {
 
 pub trait Session: Send + Sync {
     fn call<'a>(&'a self, operation: &'a str, arguments: Value) -> BackendFuture<'a>;
+
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 pub async fn create(backend: &str, config: RuntimeConfig) -> Result<Arc<dyn Session>> {

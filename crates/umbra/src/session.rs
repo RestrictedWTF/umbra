@@ -38,7 +38,7 @@ pub struct SessionEntry {
     launch: Option<(String, Option<String>)>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<String, SessionEntry>>>,
     lifecycle: Arc<Mutex<()>>,
@@ -55,11 +55,7 @@ impl std::fmt::Debug for SessionManager {
 
 impl SessionManager {
     pub fn new() -> Self {
-        Self {
-            sessions: Arc::new(RwLock::new(HashMap::new())),
-            lifecycle: Arc::new(Mutex::new(())),
-            backends: Arc::new(native_backends::Manager::default()),
-        }
+        Self::default()
     }
 
     pub(crate) async fn get(&self, session_id: &str) -> Result<Arc<DebugSession>> {
@@ -539,9 +535,15 @@ impl SessionManager {
             })?
     }
 
-    pub async fn etw_events(&self, session_id: &str) -> Result<EtwResult> {
+    pub async fn etw_events(&self, session_id: &str, limit: Option<usize>) -> Result<EtwResult> {
+        etw::validate_drain_limit(limit)?;
         self.get(session_id).await?;
-        etw::events(session_id)
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || etw::events(&session_id, limit))
+            .await
+            .map_err(|e| DebugError::Com {
+                message: format!("ETW events task panicked: {}", e),
+            })?
     }
 
     pub async fn poll_events(&self, session_id: &str) -> Result<Vec<DebugEvent>> {

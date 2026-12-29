@@ -6,4 +6,9 @@ edition = "2021"
 [dependencies]
 common = { path = "../common" }
 models = { path = "../models" }
+serde = { workspace = true }
 zydis = "4.0"
+capstone = "0.14"
+iced-x86 = "1.22"
+yaxpeax-x86 = "2.2"
+yaxpeax-arch = "0.3"

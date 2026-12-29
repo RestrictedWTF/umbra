@@ -234,7 +234,7 @@ fn run_until(engine: &DebugEngine, address: u64, timeout_ms: u32) -> Result<Valu
 
 pub(super) fn execute(engine: &DebugEngine, operation: NativeOperation) -> Result<Value> {
     match operation {
-        NativeOperation::Status {} => return status(engine),
+        NativeOperation::Status {} => status(engine),
         NativeOperation::Launch {
             command_line,
             directory,
@@ -257,18 +257,16 @@ pub(super) fn execute(engine: &DebugEngine, operation: NativeOperation) -> Resul
                 select_process_architecture(engine)?;
                 status(engine)
             });
-            if result.is_err() {
+            if let Err(error) = &result {
                 if let Err(cleanup) = engine.client.end_session(1) {
                     return Err(DebugError::Target {
                         message: format!(
-                            "launch failed: {}; target cleanup failed: {}",
-                            result.unwrap_err(),
-                            cleanup
+                            "launch failed: {error}; target cleanup failed: {cleanup}"
                         ),
                     });
                 }
             }
-            return result;
+            result
         }
         operation => {
             if matches!(&operation, NativeOperation::Terminate {}) {

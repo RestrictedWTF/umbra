@@ -1,12 +1,8 @@
-# Rust build artifacts
-/target
-crates/static-backends/host/ida/target/
+/target/
+/crates/static-backends/host/ida/target/
 **/*.rs.bk
-
-# Debug / editor cruft
 *.pdb
+__pycache__/
+*.py[cod]
 .vscode/
 .idea/
-.docs/
-.mcp-config/
-.pipeTestVMWin10Pro_Dbg

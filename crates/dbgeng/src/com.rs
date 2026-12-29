@@ -96,7 +96,7 @@ fn load_engine() -> Result<EngineLibrary> {
     } else {
         unsafe { LoadLibraryExW(windows::core::w!("dbgeng.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
     }.map_err(|error| unavailable(format!("Cannot load DbgEng ({error}). Install Debugging Tools for Windows or set UMBRA_DBGENG_DIR.")))?;
-    let create = unsafe { GetProcAddress(module, PCSTR(b"DebugCreate\0".as_ptr())) };
+    let create = unsafe { GetProcAddress(module, PCSTR(c"DebugCreate".as_ptr().cast())) };
     let Some(create) = create else {
         unsafe {
             let _ = FreeLibrary(module);

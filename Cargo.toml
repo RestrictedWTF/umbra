@@ -8,10 +8,22 @@ members = [
     "crates/disassembler",
     "crates/extensions",
     "crates/etw",
+    "crates/frida",
     "crates/symbols",
     "crates/ttd",
     "crates/umbra",
+    "crates/setup",
     "crates/static-backends",
+    "crates/emulation",
+    "crates/instrumentation",
+    "crates/comparison",
+    "crates/forensics",
+    "crates/network",
+    "crates/fuzzing",
+    "crates/solver",
+    "crates/android",
+    "crates/unity",
+    "crates/nativeaot",
 ]
 exclude = [
     "crates/static-backends/host/ida",
@@ -41,3 +53,6 @@ windows = { version = "0.52", features = [
 rmcp = "=3.9.0"
 schemars = "1.2"
 pdb = "0.8"
+
+[profile.dev.package.zydis]
+opt-level = 1

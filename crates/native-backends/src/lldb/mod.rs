@@ -121,6 +121,10 @@ impl Session for LldbSession {
             result
         })
     }
+
+    fn is_closed(&self) -> bool {
+        self.core.wire.is_closed()
+    }
 }
 
 impl Drop for LldbSession {

@@ -487,6 +487,11 @@ impl Transport {
         json!({"events": events, "dropped_events": dropped, "remaining_events": state.events.len()})
     }
 
+    pub fn is_closed(&self) -> bool {
+        let state = self.lock();
+        !state.alive && state.cleanup.is_some()
+    }
+
     pub fn execution_started(&self) -> u64 {
         let mut state = self.lock();
         state.phase = "running".into();

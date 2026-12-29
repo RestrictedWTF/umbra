@@ -134,15 +134,13 @@ impl DebugControl {
                 )?;
                 Ok(bp.GetId()?)
             })();
-            if result.is_err() {
+            if let Err(error) = &result {
                 let cleanup = self.0.RemoveBreakpoint(&bp);
                 std::mem::forget(bp);
                 if let Err(cleanup) = cleanup {
                     return Err(DebugError::Target {
                         message: format!(
-                            "breakpoint setup failed: {}; cleanup failed: {}",
-                            result.unwrap_err(),
-                            cleanup
+                            "breakpoint setup failed: {error}; cleanup failed: {cleanup}"
                         ),
                     });
                 }

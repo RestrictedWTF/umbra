@@ -1,0 +1,13 @@
+[package]
+name = "emulation"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../common" }
+models = { path = "../models" }
+static-backends = { path = "../static-backends" }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

@@ -2,50 +2,58 @@ use crate::session::SessionManager;
 use crate::ttd_manager::TtdManager;
 use common::{validate_command_arg, validate_debugger_command};
 use models::*;
-use rmcp::{handler::server::wrapper::Parameters, tool, tool_handler, tool_router, ServerHandler};
+use rmcp::{
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    tool, tool_handler, tool_router, ServerHandler,
+};
 use static_backends::catalogue::Dispatcher;
 use static_backends::StaticManager;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct DebugMcpServer {
     pub session_manager: Arc<SessionManager>,
     pub ttd_manager: Arc<TtdManager>,
     pub static_manager: Arc<StaticManager>,
+    pub frida_manager: Arc<frida::FridaManager>,
+    pub emulation_manager: Arc<emulation::EmulationManager>,
+    pub procmon_manager: Arc<crate::procmon::ProcmonManager>,
+    pub ghidra_manager: Arc<static_backends::ghidra::GhidraManager>,
+    pub binja_manager: Arc<static_backends::binja::BinjaManager>,
+    pub network_manager: Arc<network::NetworkManager>,
+    pub il2cpp_manager: Arc<unity::Il2CppManager>,
+    pub nativeaot_manager: Arc<nativeaot::NativeAotManager>,
 }
 
 impl DebugMcpServer {
-    fn public_router() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
-        let mut router = Self::tool_router();
-        for tool in router.list_all() {
-            if !matches!(
-                tool.name.as_ref(),
-                "umbra_help"
-                    | "umbra_read"
-                    | "umbra_call"
-                    | "native_help"
-                    | "native_call"
-                    | "etw_start"
-                    | "etw_stop"
-                    | "etw_events"
-                    | "ttd_open"
-                    | "ttd_seek"
-                    | "ttd_close"
-                    | "pdb_resolve_type"
-                    | "pdb_list_types"
-            ) {
-                router.remove_route(tool.name.as_ref());
-            }
-        }
-        router
+    fn public_router() -> &'static ToolRouter<Self> {
+        static ROUTER: LazyLock<ToolRouter<DebugMcpServer>> = LazyLock::new(|| {
+            let mut router = DebugMcpServer::tool_router();
+            router.map.retain(|name, _| {
+                matches!(
+                    name.as_ref(),
+                    "umbra_help"
+                        | "umbra_read"
+                        | "umbra_call"
+                        | "native_help"
+                        | "native_call"
+                        | "etw_start"
+                        | "etw_stop"
+                        | "etw_events"
+                        | "ttd_open"
+                        | "ttd_seek"
+                        | "ttd_close"
+                        | "pdb_resolve_type"
+                        | "pdb_list_types"
+                )
+            });
+            router
+        });
+        &ROUTER
     }
 
     pub fn new() -> Self {
-        Self {
-            session_manager: Arc::new(SessionManager::new()),
-            ttd_manager: Arc::new(TtdManager::new()),
-            static_manager: Arc::new(StaticManager::default()),
-        }
+        Self::default()
     }
 
     fn to_json<T: serde::Serialize>(value: &T) -> String {
@@ -75,14 +83,7 @@ impl DebugMcpServer {
         &self,
         Parameters(params): Parameters<crate::catalogue::UmbraDispatch>,
     ) -> rmcp::model::CallToolResult {
-        crate::catalogue::dispatch(
-            Dispatcher::Read,
-            &self.session_manager,
-            &self.ttd_manager,
-            &self.static_manager,
-            params,
-        )
-        .await
+        crate::catalogue::dispatch(Dispatcher::Read, self, params).await
     }
 
     #[tool(
@@ -92,14 +93,7 @@ impl DebugMcpServer {
         &self,
         Parameters(params): Parameters<crate::catalogue::UmbraDispatch>,
     ) -> rmcp::model::CallToolResult {
-        crate::catalogue::dispatch(
-            Dispatcher::Call,
-            &self.session_manager,
-            &self.ttd_manager,
-            &self.static_manager,
-            params,
-        )
-        .await
+        crate::catalogue::dispatch(Dispatcher::Call, self, params).await
     }
 
     #[tool(
@@ -443,8 +437,10 @@ impl DebugMcpServer {
     }
 
     #[tool(description = "Get ETW events collected in the target debugging session")]
-    async fn etw_events(&self, Parameters(params): Parameters<GenericSessionParams>) -> String {
-        match crate::shared::etw_events(&self.session_manager, &params.session_id).await {
+    async fn etw_events(&self, Parameters(params): Parameters<EtwEventsParams>) -> String {
+        match crate::shared::etw_events(&self.session_manager, &params.session_id, params.limit)
+            .await
+        {
             Ok(result) => Self::to_json(&result),
             Err(e) => serde_json::json!({"error": e.to_string()}).to_string(),
         }
@@ -520,3 +516,60 @@ impl DebugMcpServer {
 
 #[tool_handler(router = Self::public_router(), name = "umbra", version = "0.1.0", instructions = "Start with umbra_help to browse categories, tools, and schemas, then use umbra_read for verified inspection or umbra_call for mutations, execution control, and scripting. Legacy native_help, native_call, and flat ETW/TTD/PDB tools remain available for compatibility.")]
 impl ServerHandler for DebugMcpServer {}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, DebugMcpServer};
+
+    #[test]
+    fn public_router_exposes_only_catalogue_and_compatibility_tools() {
+        let router = DebugMcpServer::public_router();
+        let tools = router.list_all();
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            [
+                "etw_events",
+                "etw_start",
+                "etw_stop",
+                "native_call",
+                "native_help",
+                "pdb_list_types",
+                "pdb_resolve_type",
+                "ttd_close",
+                "ttd_open",
+                "ttd_seek",
+                "umbra_call",
+                "umbra_help",
+                "umbra_read",
+            ]
+        );
+        for hidden in [
+            "debug_attach",
+            "session_list",
+            "kernel_list_drivers",
+            "symbols_lookup",
+            "extensions_invoke",
+            "unknown",
+        ] {
+            assert!(router.get(hidden).is_none(), "{hidden}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_router_keeps_managers_local_to_each_server() {
+        let first = DebugMcpServer::new();
+        let router = DebugMcpServer::public_router();
+        let second = DebugMcpServer::new();
+        assert!(std::ptr::eq(router, DebugMcpServer::public_router()));
+        assert!(!Arc::ptr_eq(
+            &first.session_manager,
+            &second.session_manager
+        ));
+        assert!(!Arc::ptr_eq(&first.static_manager, &second.static_manager));
+        assert!(Arc::ptr_eq(
+            &first.session_manager,
+            &first.clone().session_manager
+        ));
+    }
+}

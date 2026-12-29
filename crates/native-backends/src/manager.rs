@@ -127,11 +127,21 @@ impl Manager {
             session.call(operation, arguments),
         )
         .await
-        .map_err(|_| DebugError::Timeout)??;
+        .map_err(|_| DebugError::Timeout)
+        .and_then(|result| result);
         if operation == "detach" {
-            self.sessions.write().await.remove(id);
+            if result.is_ok() || session.is_closed() {
+                let mut sessions = self.sessions.write().await;
+                if sessions
+                    .get(id)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.session, &session))
+                {
+                    sessions.remove(id);
+                }
+            }
+            return result;
         }
-        Ok(result)
+        result
     }
 
     async fn session(&self, backend: &str, id: &str) -> Result<Arc<dyn Session>> {
@@ -281,7 +291,7 @@ impl Manager {
                         message: format!("cancelled session cleanup task failed: {error}"),
                     })
                     .and_then(|result| result);
-                (None, result)
+                (None, result, true)
             });
         }
         for (id, session) in sessions {
@@ -291,21 +301,24 @@ impl Manager {
                         .await
                         .map_err(|_| DebugError::Timeout)
                         .and_then(|result| result);
-                (Some(id), result)
+                let retired = result.is_ok() || session.is_closed();
+                (Some(id), result, retired)
             });
         }
         let mut errors = Vec::new();
         while let Some(result) = tasks.join_next().await {
             match result {
-                Ok((id, Ok(_))) => {
-                    if let Some(id) = id {
-                        self.sessions.write().await.remove(&id);
+                Ok((id, outcome, retired)) => {
+                    if let (Some(id), true) = (&id, retired) {
+                        self.sessions.write().await.remove(id);
+                    }
+                    if let Err(error) = outcome {
+                        errors.push(format!(
+                            "{}: {error}",
+                            id.as_deref().unwrap_or("cancelled opening")
+                        ));
                     }
                 }
-                Ok((id, Err(error))) => errors.push(format!(
-                    "{}: {error}",
-                    id.as_deref().unwrap_or("cancelled opening")
-                )),
                 Err(error) => errors.push(format!("backend cleanup task failed: {error}")),
             }
         }
@@ -316,5 +329,143 @@ impl Manager {
                 message: errors.join("; "),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BackendFuture;
+    use std::sync::atomic::AtomicUsize;
+
+    struct MockSession {
+        closed: AtomicBool,
+        detach_attempts: AtomicUsize,
+        fail_until_attempt: usize,
+    }
+
+    impl MockSession {
+        fn new(closed: bool, fail_until_attempt: usize) -> Arc<Self> {
+            Arc::new(Self {
+                closed: AtomicBool::new(closed),
+                detach_attempts: AtomicUsize::new(0),
+                fail_until_attempt,
+            })
+        }
+    }
+
+    impl Session for MockSession {
+        fn call<'a>(&'a self, operation: &'a str, _arguments: Value) -> BackendFuture<'a> {
+            let op = operation.to_owned();
+            Box::pin(async move {
+                if op == "detach" {
+                    let attempt = self.detach_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err(DebugError::Target {
+                            message: "x64dbg worker is closed".into(),
+                        });
+                    }
+                    if attempt <= self.fail_until_attempt {
+                        return Err(DebugError::Target {
+                            message: "Target detach timed out".into(),
+                        });
+                    }
+                    self.closed.store(true, Ordering::Release);
+                    return Ok(json!({"detached": true}));
+                }
+                Ok(json!({}))
+            })
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::Acquire)
+        }
+    }
+
+    impl Manager {
+        async fn insert_mock_session(&self, backend: &str, id: &str, session: Arc<dyn Session>) {
+            let permit = self.capacity.clone().try_acquire_owned().unwrap();
+            self.sessions.write().await.insert(
+                id.to_string(),
+                Entry {
+                    backend: backend.to_string(),
+                    target: json!({"operation": "launch"}),
+                    session,
+                    _permit: permit,
+                },
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recoverable_detach_failure_preserves_session_for_retry_while_closed_worker_frees_slot()
+    {
+        let manager = Manager::default();
+        let recoverable = MockSession::new(false, 1);
+        manager
+            .insert_mock_session("x64dbg", "s-recover", recoverable.clone())
+            .await;
+
+        let err = manager
+            .call("x64dbg", "detach", Some("s-recover"), json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Target detach timed out"));
+        assert_eq!(manager.capacity.available_permits(), MAX_SESSIONS - 1);
+        assert!(manager.sessions.read().await.contains_key("s-recover"));
+
+        let retry = manager
+            .call("x64dbg", "detach", Some("s-recover"), json!({}))
+            .await
+            .unwrap();
+        assert_eq!(retry["detached"], true);
+        assert_eq!(manager.capacity.available_permits(), MAX_SESSIONS);
+        assert!(!manager.sessions.read().await.contains_key("s-recover"));
+
+        for i in 0..(MAX_SESSIONS - 1) {
+            manager
+                .insert_mock_session("x64dbg", &format!("live-{i}"), MockSession::new(false, 0))
+                .await;
+        }
+        let dead = MockSession::new(true, 0);
+        manager
+            .insert_mock_session("x64dbg", "dead-worker", dead)
+            .await;
+        assert_eq!(manager.capacity.available_permits(), 0);
+
+        let blocked = manager
+            .call("x64dbg", "launch", None, json!({"program": "C:\\test.exe"}))
+            .await
+            .unwrap_err();
+        assert!(blocked.to_string().contains("session limit reached"));
+
+        let dead_err = manager
+            .call("x64dbg", "detach", Some("dead-worker"), json!({}))
+            .await
+            .unwrap_err();
+        assert!(dead_err.to_string().contains("x64dbg worker is closed"));
+        assert!(!manager.sessions.read().await.contains_key("dead-worker"));
+        assert_eq!(manager.capacity.available_permits(), 1);
+
+        manager
+            .insert_mock_session("x64dbg", "reused-slot", MockSession::new(false, 0))
+            .await;
+        assert_eq!(manager.capacity.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn close_all_retires_closed_workers_while_reporting_cleanup_errors() {
+        let manager = Manager::default();
+        manager
+            .insert_mock_session("x64dbg", "dead-close", MockSession::new(true, 0))
+            .await;
+        manager
+            .insert_mock_session("x64dbg", "live-ok", MockSession::new(false, 0))
+            .await;
+
+        let err = manager.close_all().await.unwrap_err();
+        assert!(err.to_string().contains("dead-close"));
+        assert!(manager.sessions.read().await.is_empty());
+        assert_eq!(manager.capacity.available_permits(), MAX_SESSIONS);
     }
 }

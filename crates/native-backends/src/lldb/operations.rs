@@ -1445,12 +1445,12 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 fn decode_base64(encoded: &str) -> Result<Vec<u8>> {
-    if encoded.len() > MAX_MEMORY.div_ceil(3) * 4 || encoded.len() % 4 != 0 {
+    let (blocks, remainder) = encoded.as_bytes().as_chunks::<4>();
+    if !remainder.is_empty() || blocks.len() > MAX_MEMORY.div_ceil(3) {
         return Err(target("Invalid or excessive memory base64 data"));
     }
-    let mut bytes = Vec::with_capacity(encoded.len() / 4 * 3);
-    let blocks = encoded.len() / 4;
-    for (index, block) in encoded.as_bytes().chunks_exact(4).enumerate() {
+    let mut bytes = Vec::with_capacity(blocks.len() * 3);
+    for (index, block) in blocks.iter().enumerate() {
         let mut values = [0u8; 4];
         let padding = if block[2] == b'=' {
             2
@@ -1459,7 +1459,7 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>> {
         } else {
             0
         };
-        if (padding != 0 && index + 1 != blocks) || (padding == 2 && block[3] != b'=') {
+        if (padding != 0 && index + 1 != blocks.len()) || (padding == 2 && block[3] != b'=') {
             return Err(target("Invalid base64 padding"));
         }
         for position in 0..4 - padding {
@@ -1493,6 +1493,16 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_base64_requires_complete_blocks_and_final_padding() {
+        for bytes in [b"".as_slice(), b"a", b"ab", b"abc", b"abcd"] {
+            assert_eq!(decode_base64(&encode_base64(bytes)).unwrap(), bytes);
+        }
+        for invalid in ["Y", "YQ", "YQ=", "YQ==YQ==", "YQ=A", "YR==", "YWJ="] {
+            assert!(decode_base64(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn run_until_requires_exact_verified_binding() {

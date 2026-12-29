@@ -1,0 +1,20 @@
+[package]
+name = "nativeaot"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../common" }
+disassembler = { path = "../disassembler" }
+models = { path = "../models" }
+goblin = "0.10"
+hashbrown = { version = "0.17", default-features = false }
+memchr = "2"
+sha2 = "0.10"
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+archmage = "=0.9.33"

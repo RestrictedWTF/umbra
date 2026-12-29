@@ -484,18 +484,18 @@ pub fn dispatch(
                 .result_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
-            Ok((
-                json!({
-                    "success": output.success,
-                    "stdout": output.stdout,
-                    "stderr": output.stderr,
-                    "result": parsed_result,
-                    "result_raw": output.result_json,
-                    "result_is_repr": output.result_is_repr,
-                    "error": output.error,
-                }),
-                false,
-            ))
+            let mut payload = json!({
+                "success": output.success,
+                "stdout": output.stdout,
+                "stderr": output.stderr,
+                "result": parsed_result,
+                "result_raw": output.result_json,
+                "result_is_repr": output.result_is_repr,
+            });
+            if let Some(error) = output.error {
+                payload["error"] = Value::String(error);
+            }
+            Ok((payload, false))
         }
         "analyze" => {
             let db = req_db_mut(state)?;

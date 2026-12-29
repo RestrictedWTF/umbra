@@ -1,5 +1,9 @@
 pub mod catalogue;
+pub mod correlation;
+pub mod il2cpp_bridge;
 pub mod native;
+pub mod nativeaot_bridge;
+pub mod procmon;
 pub mod server;
 pub mod session;
 pub mod shared;

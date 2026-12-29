@@ -1,10 +1,12 @@
 use crate::session::SessionManager;
+use crate::shared::serialize;
 use common::{DebugError, Result};
 use models::{native::NativeOperation, Address};
 use rmcp::model::CallToolResult;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::LazyLock;
 
 fn default_tool() -> String {
     "dbgeng".into()
@@ -121,6 +123,7 @@ enum CoreOperation {
 pub(crate) struct Operation {
     pub(crate) name: String,
     pub(crate) description: &'static str,
+    folded_description: String,
     pub(crate) mutates: bool,
     pub(crate) session_required: bool,
     pub(crate) schema: Value,
@@ -205,6 +208,7 @@ pub(crate) fn operations() -> Vec<Operation> {
                     result.push(Operation {
                         name: name.into(),
                         description,
+                        folded_description: description.to_lowercase(),
                         mutates,
                         session_required,
                         schema: arguments,
@@ -216,6 +220,17 @@ pub(crate) fn operations() -> Vec<Operation> {
     }
     result.sort_by(|a, b| a.name.cmp(&b.name));
     result
+}
+
+static OPERATIONS: LazyLock<Vec<Operation>> = LazyLock::new(operations);
+
+fn lookup_operation(name: &str) -> Result<&'static Operation> {
+    OPERATIONS
+        .binary_search_by(|op| op.name.as_str().cmp(name))
+        .map(|index| &OPERATIONS[index])
+        .map_err(|_| DebugError::InvalidParameter {
+            message: format!("Unknown native operation '{name}'"),
+        })
 }
 
 fn validate_tool(tool: &str) -> Result<()> {
@@ -252,36 +267,45 @@ pub fn help(params: NativeHelp) -> Result<Value> {
             params.limit,
         );
     }
-    let ops = operations();
     if let Some(name) = params.operation {
-        let op =
-            ops.iter()
-                .find(|o| o.name == name)
-                .ok_or_else(|| DebugError::InvalidParameter {
-                    message: format!("Unknown native operation '{name}'"),
-                })?;
-        return Ok(
-            json!({"tool":"dbgeng","operation":op.name,"description":op.description,"session_required":op.session_required,"mutates_state":op.mutates,"arguments_schema":op.schema}),
-        );
+        let op = lookup_operation(&name)?;
+        let mut detail = json!({
+            "tool":"dbgeng",
+            "operation":op.name,
+            "description":op.description,
+            "session_required":op.session_required,
+            "mutates_state":op.mutates
+        });
+        detail["arguments_schema"] = op.schema.clone();
+        return Ok(detail);
     }
     let query = params.query.unwrap_or_default().to_lowercase();
-    let matching: Vec<_> = ops
-        .iter()
-        .filter(|o| {
-            query.is_empty()
-                || o.name.contains(&query)
-                || o.description.to_lowercase().contains(&query)
-        })
-        .collect();
-    let page: Vec<_> = matching.iter().skip(params.offset).take(params.limit).map(|o| json!({"operation":o.name,"description":o.description,"session_required":o.session_required,"mutates_state":o.mutates})).collect();
-    let end = params.offset.saturating_add(page.len());
-    Ok(
-        json!({"tool":"dbgeng","total":matching.len(),"operations":page,"next_offset":if end<matching.len(){Some(end)}else{None}}),
-    )
-}
-
-fn serialize<T: Serialize>(value: T) -> Result<Value> {
-    Ok(serde_json::to_value(value)?)
+    let range = params.offset..params.offset.saturating_add(params.limit);
+    let mut page = Vec::with_capacity(params.limit.min(OPERATIONS.len()));
+    let mut total = 0;
+    for op in OPERATIONS.iter() {
+        if !query.is_empty() && !op.name.contains(&query) && !op.folded_description.contains(&query)
+        {
+            continue;
+        }
+        if range.contains(&total) {
+            page.push(json!({
+                "operation":op.name,
+                "description":op.description,
+                "session_required":op.session_required,
+                "mutates_state":op.mutates
+            }));
+        }
+        total += 1;
+    }
+    let mut result = json!({
+        "tool":"dbgeng",
+        "total":total,
+        "operations":null,
+        "next_offset":(range.end < total).then_some(range.end)
+    });
+    result["operations"] = Value::Array(page);
+    Ok(result)
 }
 
 fn validate_memory_range(address: u64, size: usize) -> Result<()> {
@@ -331,12 +355,7 @@ pub(crate) async fn dispatch_dbgeng(
     session_id_opt: Option<&str>,
     arguments: Value,
 ) -> Result<Value> {
-    let op = operations()
-        .into_iter()
-        .find(|o| o.name == operation)
-        .ok_or_else(|| DebugError::InvalidParameter {
-            message: format!("Unknown native operation '{operation}'"),
-        })?;
+    let op = lookup_operation(operation)?;
     let session_id = session_id_opt.unwrap_or_default();
     if op.session_required && session_id.is_empty() {
         return Err(DebugError::InvalidParameter {
@@ -503,6 +522,67 @@ mod tests {
             .get("address")
             .is_some());
         assert!(help(serde_json::from_value(json!({"tool":"unknown"})).unwrap()).is_err());
+    }
+
+    #[test]
+    fn help_pages_match_sorted_typed_operations() {
+        let ops = operations();
+        for query in ["", "LiSt", "x86", "\u{212a}ernel", "no such entry"] {
+            let lower = query.to_lowercase();
+            let expected: Vec<_> = ops
+                .iter()
+                .filter(|o| {
+                    o.name.contains(&lower) || o.description.to_lowercase().contains(&lower)
+                })
+                .map(|o| {
+                    json!({
+                        "operation":o.name,
+                        "description":o.description,
+                        "session_required":o.session_required,
+                        "mutates_state":o.mutates
+                    })
+                })
+                .collect();
+            for offset in (0..=expected.len()).step_by(7).chain([usize::MAX]) {
+                let page = help(NativeHelp {
+                    tool: Some("dbgeng".into()),
+                    operation: None,
+                    query: Some(query.into()),
+                    offset,
+                    limit: 7,
+                })
+                .unwrap();
+                let end = offset.saturating_add(7);
+                assert_eq!(page["total"], expected.len());
+                assert_eq!(
+                    page["next_offset"],
+                    json!((end < expected.len()).then_some(end))
+                );
+                assert_eq!(
+                    page["operations"],
+                    json!(&expected[offset.min(expected.len())..end.min(expected.len())])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_help_returns_independent_typed_schemas() {
+        for op in operations() {
+            let lookup = || {
+                help(NativeHelp {
+                    tool: None,
+                    operation: Some(op.name.clone()),
+                    query: None,
+                    offset: 0,
+                    limit: 1,
+                })
+                .unwrap()
+            };
+            let mut first = lookup();
+            assert_eq!(first["arguments_schema"].take(), op.schema);
+            assert_eq!(lookup()["arguments_schema"], op.schema);
+        }
     }
 
     #[test]

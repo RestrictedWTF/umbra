@@ -27,7 +27,7 @@ fn text<'a>(arguments: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn optional_text<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>> {
-    if arguments.get(key).map_or(true, Value::is_null) {
+    if arguments.get(key).is_none_or(Value::is_null) {
         Ok(None)
     } else {
         text(arguments, key).map(Some)
@@ -966,7 +966,7 @@ async fn create_breakpoint(session: &GdbSession, arguments: &Value) -> Result<Va
                 .get("address")
                 .is_some_and(|value| !value.is_null())
             {
-                let size = if arguments.get("data_size").map_or(true, Value::is_null) {
+                let size = if arguments.get("data_size").is_none_or(Value::is_null) {
                     1
                 } else {
                     integer(arguments, "data_size", None, 1, 8)?
@@ -1158,17 +1158,17 @@ async fn read_memory(session: &GdbSession, address: u64, size: u64) -> Result<Va
         let contents = block["contents"]
             .as_str()
             .ok_or_else(|| target_error("GDB memory contents missing"))?;
-        if contents.len() % 2 != 0 || contents.len() > MAX_MEMORY as usize * 2 {
+        let (pairs, remainder) = contents.as_bytes().as_chunks::<2>();
+        if !remainder.is_empty() || pairs.len() > MAX_MEMORY as usize {
             return Err(target_error("Invalid GDB memory block length"));
         }
-        let decoded: Vec<u8> = contents
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|pair| {
-                let high = (pair[0] as char)
+        let decoded: Vec<u8> = pairs
+            .iter()
+            .map(|&[high, low]| {
+                let high = (high as char)
                     .to_digit(16)
                     .ok_or_else(|| target_error("Invalid GDB memory hex"))?;
-                let low = (pair[1] as char)
+                let low = (low as char)
                     .to_digit(16)
                     .ok_or_else(|| target_error("Invalid GDB memory hex"))?;
                 Ok((high * 16 + low) as u8)

@@ -110,4 +110,8 @@ impl Session for GdbSession {
             result
         })
     }
+
+    fn is_closed(&self) -> bool {
+        !self.worker.snapshot().alive
+    }
 }

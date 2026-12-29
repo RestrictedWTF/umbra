@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -62,9 +62,17 @@ struct Request {
     response: oneshot::Sender<Result<Value>>,
 }
 
+struct PendingRequest {
+    deadline: Instant,
+    response: oneshot::Sender<Result<Value>>,
+    closing: bool,
+    must_ack: bool,
+}
+
 struct Client {
     requests: mpsc::Sender<Request>,
     abandoned: mpsc::Sender<()>,
+    closed: Arc<AtomicBool>,
     serial: Mutex<()>,
     next_id: AtomicU64,
     timeout_ms: u32,
@@ -116,9 +124,12 @@ async fn frame<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Result<Option
     }
 }
 
-fn drain_diagnostics(
-    mut stream: tokio::process::ChildStderr,
-) -> (mpsc::Receiver<Vec<u8>>, tokio::task::JoinHandle<()>) {
+struct DiagnosticReader {
+    receiver: mpsc::Receiver<Vec<u8>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn drain_diagnostics(mut stream: tokio::process::ChildStderr) -> DiagnosticReader {
     let (sender, receiver) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
@@ -132,7 +143,7 @@ fn drain_diagnostics(
             }
         }
     });
-    (receiver, task)
+    DiagnosticReader { receiver, task }
 }
 
 pub(crate) async fn create(config: RuntimeConfig) -> Result<Arc<dyn Session>> {
@@ -185,7 +196,7 @@ pub(crate) async fn create(config: RuntimeConfig) -> Result<Arc<dyn Session>> {
         .stderr
         .take()
         .ok_or_else(|| failure("Missing host stderr"))?;
-    let (diagnostic_receiver, diagnostic_reader) = drain_diagnostics(diagnostics);
+    let diagnostic_reader = drain_diagnostics(diagnostics);
     let hello = time::timeout(
         Duration::from_millis(u64::from(config.timeout_ms.clamp(100, 60_000))),
         frame(&mut output),
@@ -207,21 +218,24 @@ pub(crate) async fn create(config: RuntimeConfig) -> Result<Arc<dyn Session>> {
     }
     let (requests, receiver) = mpsc::channel(32);
     let (abandoned, abandoned_receiver) = mpsc::channel(1);
+    let closed = Arc::new(AtomicBool::new(false));
+    let worker_closed = closed.clone();
     tokio::spawn(async move {
         supervise(
             child,
             input,
             output,
-            diagnostic_receiver,
             diagnostic_reader,
             receiver,
             abandoned_receiver,
+            worker_closed,
         )
         .await;
     });
     Ok(Arc::new(Client {
         requests,
         abandoned,
+        closed,
         serial: Mutex::new(()),
         next_id: AtomicU64::new(1),
         timeout_ms: config.timeout_ms.clamp(100, 60_000),
@@ -279,16 +293,20 @@ impl Session for Client {
             result
         })
     }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.requests.is_closed()
+    }
 }
 
 async fn supervise(
     mut child: Child,
     mut input: tokio::process::ChildStdin,
     mut output: BufReader<tokio::process::ChildStdout>,
-    mut diagnostic_receiver: mpsc::Receiver<Vec<u8>>,
-    diagnostic_reader: tokio::task::JoinHandle<()>,
+    mut diagnostic_reader: DiagnosticReader,
     mut requests: mpsc::Receiver<Request>,
     mut abandoned: mpsc::Receiver<()>,
+    closed: Arc<AtomicBool>,
 ) {
     let (records, mut incoming) = mpsc::channel(32);
     let reader = tokio::spawn(async move {
@@ -300,8 +318,7 @@ async fn supervise(
             }
         }
     });
-    let mut pending: HashMap<u64, (Instant, oneshot::Sender<Result<Value>>, bool, bool)> =
-        HashMap::new();
+    let mut pending: HashMap<u64, PendingRequest> = HashMap::new();
     let mut shutdown_response = None;
     let mut events = VecDeque::new();
     let mut event_sizes = VecDeque::new();
@@ -316,7 +333,11 @@ async fn supervise(
             biased;
             Some(()) = abandoned.recv() => { break "x64dbg call result was abandoned; target cleanup required".into(); }
             _ = timer.tick() => {
-                if pending.values().any(|(deadline, response, _, must_ack)| Instant::now() >= *deadline || (*must_ack && response.is_closed())) { break "x64dbg request expired or its caller was released; worker cleanup required".into(); }
+                if pending.values().any(|request| {
+                    Instant::now() >= request.deadline || (request.must_ack && request.response.is_closed())
+                }) {
+                    break "x64dbg request expired or its caller was released; worker cleanup required".into();
+                }
             }
             request = requests.recv() => {
                 let Some(request) = request else { break "Session released".to_string(); };
@@ -349,7 +370,12 @@ async fn supervise(
                 encoded.push(b'\n');
                 let written = time::timeout_at(request.deadline, input.write_all(&encoded)).await;
                 if !matches!(written, Ok(Ok(()))) { let _ = request.response.send(Err(failure("x64dbg transport write failed"))); break "Transport write failed".into(); }
-                pending.insert(request.id, (request.deadline, request.response, closing, must_ack));
+                pending.insert(request.id, PendingRequest {
+                    deadline: request.deadline,
+                    response: request.response,
+                    closing,
+                    must_ack,
+                });
             }
             record = incoming.recv() => {
                 let record = match record { Some(Ok(Some(record))) => record, Some(Err(e)) => break e.to_string(), _ => break "x64dbg host closed stdout".into() };
@@ -379,7 +405,7 @@ async fn supervise(
                 } else if let Some(id) = record.get("id").and_then(Value::as_u64) {
                     let observed = record.get("status").or_else(|| record.get("result").filter(|value| value.get("state").is_some()));
                     if let Some(observed) = observed.filter(|value| value.is_object()) { cached_status = observed.clone(); cached_status["source"] = json!("host_protocol_cache"); }
-                    if let Some((_, response, closing, must_ack)) = pending.remove(&id) {
+                    if let Some(request) = pending.remove(&id) {
                         let result = if let Some(error) = record.get("error") {
                             match error["code"].as_str() {
                                 Some("timeout") => Err(DebugError::Timeout),
@@ -388,15 +414,15 @@ async fn supervise(
                                 _ => Err(failure(error["message"].as_str().unwrap_or("x64dbg operation failed"))),
                             }
                         } else if let Some(result) = record.get("result") { Ok(result.clone()) } else { Err(failure("Host response omitted result and error")) };
-                        if closing && result.is_ok() {
-                            shutdown_response = Some((response, result));
+                        if request.closing && result.is_ok() {
+                            shutdown_response = Some((request.response, result));
                             break "x64dbg detached and requested shutdown".into();
                         }
-                        if response.send(result).is_err() && must_ack { break "x64dbg result delivery failed; target cleanup required".into(); }
+                        if request.response.send(result).is_err() && request.must_ack { break "x64dbg result delivery failed; target cleanup required".into(); }
                     } else { break format!("Uncorrelated x64dbg response {id}"); }
                 } else { break "Host record omitted id and event".into(); }
             }
-            Some(bytes) = diagnostic_receiver.recv() => {
+            Some(bytes) = diagnostic_reader.receiver.recv() => {
                 retained_diagnostics.extend(bytes);
                 while retained_diagnostics.len() > MAX_DIAGNOSTICS { retained_diagnostics.pop_front(); }
             }
@@ -419,6 +445,8 @@ async fn supervise(
         let _ = child.start_kill();
         let _ = time::timeout(Duration::from_secs(1), child.wait()).await;
     }
+    closed.store(true, Ordering::Release);
+    drop(requests);
     if let Some((response, result)) = shutdown_response {
         let result = if matches!(cleanup, Ok(Ok(()))) {
             result
@@ -429,11 +457,37 @@ async fn supervise(
         };
         let _ = response.send(result);
     }
-    for (_, (_, response, _, _)) in pending {
-        let _ = response.send(Err(failure(format!(
+    for request in pending.into_values() {
+        let _ = request.response.send(Err(failure(format!(
             "{reason}; worker exited; cleanup: {cleanup:?}"
         ))));
     }
     reader.abort();
-    diagnostic_reader.abort();
+    diagnostic_reader.task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_x64dbg_client_reports_closed_and_fails_detach() {
+        let (requests, receiver) = mpsc::channel(1);
+        let (abandoned, _abandoned_rx) = mpsc::channel(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let client = Client {
+            requests,
+            abandoned,
+            closed: closed.clone(),
+            serial: Mutex::new(()),
+            next_id: AtomicU64::new(1),
+            timeout_ms: 5000,
+        };
+        assert!(!client.is_closed());
+        closed.store(true, Ordering::Release);
+        drop(receiver);
+        assert!(client.is_closed());
+        let err = client.call("detach", json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("x64dbg worker is closed"));
+    }
 }

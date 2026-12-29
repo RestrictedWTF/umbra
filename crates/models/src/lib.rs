@@ -5,7 +5,10 @@ use serde::{
 };
 use std::{borrow::Cow, fmt};
 
+mod bytes;
 pub mod native;
+
+pub use bytes::bytes_flexible;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionInfo {
@@ -287,6 +290,14 @@ pub struct EtwEvent {
 pub struct EtwResult {
     pub events: Vec<EtwEvent>,
     pub status: String,
+    #[serde(default)]
+    pub dropped_events: u64,
+    #[serde(default)]
+    pub upstream_lost_events: u64,
+    #[serde(default)]
+    pub remaining_events: usize,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -329,7 +340,7 @@ impl Serialize for Address {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&format!("0x{:x}", self.0))
+        hexfmt::serialize(&self.0, serializer)
     }
 }
 
@@ -368,23 +379,12 @@ impl<'de> Deserialize<'de> for Address {
             where
                 E: de::Error,
             {
-                parse_address(value).map_err(E::custom)
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                parse_address(&value).map_err(E::custom)
+                parse_u64_str(value).map(Address).map_err(E::custom)
             }
         }
 
         deserializer.deserialize_any(AddressVisitor)
     }
-}
-
-fn parse_address(value: &str) -> Result<Address, String> {
-    parse_u64_str(value).map(Address)
 }
 
 fn parse_u64_str(value: &str) -> Result<u64, String> {
@@ -410,7 +410,7 @@ pub mod hexfmt {
     use std::fmt;
 
     pub fn serialize<S: Serializer>(value: &u64, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&format!("0x{:x}", value))
+        s.collect_str(&format_args!("0x{value:x}"))
     }
 
     struct HexVisitor;
@@ -440,7 +440,7 @@ pub mod hexfmt {
 
         pub fn serialize<S: Serializer>(value: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
             match value {
-                Some(v) => s.serialize_str(&format!("0x{:x}", v)),
+                Some(v) => super::serialize(v, s),
                 None => s.serialize_none(),
             }
         }
@@ -461,43 +461,6 @@ pub mod hexfmt {
                     .map(Some)
                     .map_err(serde::de::Error::custom),
             }
-        }
-    }
-}
-
-pub fn bytes_flexible<'de, D>(d: D) -> Result<Vec<u8>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum BytesOrHex {
-        Bytes(Vec<u8>),
-        Hex(String),
-    }
-    match BytesOrHex::deserialize(d)? {
-        BytesOrHex::Bytes(b) => Ok(b),
-        BytesOrHex::Hex(s) => {
-            let s = s.trim();
-            let s = s
-                .strip_prefix("0x")
-                .or_else(|| s.strip_prefix("0X"))
-                .unwrap_or(s);
-            let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-            if !compact.is_ascii() {
-                return Err(de::Error::custom(
-                    "hex byte string must contain ASCII hexadecimal digits",
-                ));
-            }
-            if compact.len() % 2 != 0 {
-                return Err(de::Error::custom(
-                    "hex byte string must have an even number of digits",
-                ));
-            }
-            (0..compact.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&compact[i..i + 2], 16).map_err(de::Error::custom))
-                .collect()
         }
     }
 }
@@ -532,6 +495,13 @@ pub struct SessionCreateParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GenericSessionParams {
     pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EtwEventsParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -632,7 +602,6 @@ pub struct ResolveTypeParams {
 #[cfg(test)]
 mod tests {
     use super::Address;
-    use serde_json;
 
     #[test]
     fn schema_retains_parameter_and_breakpoint_descriptions() {
@@ -666,6 +635,23 @@ mod tests {
     #[test]
     fn address_accepts_uppercase_hex_prefix() {
         assert_eq!(parse("\"0XDeadBeef\"").unwrap().0, 0xdeadbeef);
+    }
+
+    #[test]
+    fn address_accepts_owned_strings() {
+        let input = serde_json::json!(" 0XDeadBeef ");
+        assert_eq!(
+            serde_json::from_value::<Address>(input).unwrap(),
+            Address(0xdeadbeef)
+        );
+        assert!(serde_json::from_value::<Address>(serde_json::json!("0xgg")).is_err());
+    }
+
+    #[test]
+    fn address_streams_as_lowercase_hex_without_padding() {
+        let mut output = Vec::new();
+        serde_json::to_writer(&mut output, &[Address(0), Address(10), Address(u64::MAX)]).unwrap();
+        assert_eq!(output, br#"["0x0","0xa","0xffffffffffffffff"]"#);
     }
 
     #[test]
@@ -747,6 +733,32 @@ mod tests {
             serde_json::from_str(r#"{"session_id":"s","address":"0x1000","data":[144,195]}"#)
                 .unwrap();
         assert_eq!(c.data, vec![144, 195]);
+    }
+
+    #[test]
+    fn byte_strings_reject_signs_in_any_pair() {
+        for data in ["+1", "0x+f", "aa+1", "00 + a 23", "00-1"] {
+            assert!(
+                super::bytes_flexible(serde_json::json!(data)).is_err(),
+                "{data}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_strings_preserve_all_values_and_whitespace() {
+        let input: Vec<_> = (0..=u8::MAX).collect();
+        let mut text = String::from(" 0X");
+        for b in &input {
+            text.push_str(&format!("{b:02X}\u{2003}"));
+        }
+        assert_eq!(
+            super::bytes_flexible(serde_json::json!(text)).unwrap(),
+            input
+        );
+        let split_pair = super::bytes_flexible(serde_json::json!("a \t F\n 0 1")).unwrap();
+        assert_eq!(split_pair, [0xaf, 1]);
+        assert!(super::bytes_flexible(serde_json::json!([256])).is_err());
     }
 
     #[test]

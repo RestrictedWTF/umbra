@@ -46,6 +46,8 @@ static std::atomic<bool> watchdogDone{false};
 static std::atomic<bool> cleaningUp{false};
 static std::atomic<bool> contextReady{false};
 static std::atomic<bool> targetStarting{false};
+static std::atomic<bool> launchInitialized{false};
+static std::atomic<bool> loopStopped{false};
 static std::atomic<bool> cancelled{false};
 static std::atomic<uint64_t> pauseGeneration{0};
 static std::atomic<uint64_t> activeDeadline{0};
@@ -257,7 +259,7 @@ static void until(const std::function<bool()>& predicate, Clock::time_point end)
 }
 
 static void waitStopped(uint64_t generation, Clock::time_point end, bool allowExit = true) {
-    until([=] { return (pauseGeneration > generation && readableStop()) || (allowExit && !DbgIsDebugging()); }, end);
+    until([=] { return (pauseGeneration > generation && readableStop()) || (allowExit ? !DbgIsDebugging() : loopStopped.load()); }, end);
 }
 
 static void detach(Clock::time_point end) {
@@ -329,13 +331,26 @@ static Json launch(const Json& arguments) {
     auto encoded = "init " + quote(program) + "," + quote(commandLine) + "," + quote(cwd);
     Environment environment;
     environment.set(arguments.value("env", Json::object()));
+    launchInitialized = false;
+    loopStopped = false;
     StartingTarget transition;
     auto generation = pauseGeneration.load();
     command(encoded);
-    targetStarting = false;
-    require(DbgIsDebugging(), "Target launch failed; inspect retained debugger diagnostics");
-    waitStopped(generation, deadline(arguments), false);
-    require(DbgIsDebugging(), "Target launch did not establish a debug session");
+    require(DbgIsDebugging() || launchInitialized.load(), "Target launch failed; inspect retained debugger diagnostics");
+    try {
+        waitStopped(generation, deadline(arguments), false);
+        require(DbgIsDebugging() && readableStop(), "Target launch did not establish a debug session");
+    } catch(...) {
+        if(!loopStopped.load()) {
+            DbgCmdExecDirect("StopDebug");
+            auto cleanupEnd = Clock::now() + std::chrono::milliseconds(500);
+            while((DbgIsDebugging() || (launchInitialized.load() && !loopStopped.load())) && Clock::now() < cleanupEnd) {
+                pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        throw;
+    }
     lastLaunch = arguments;
     return status();
 }
@@ -402,13 +417,14 @@ static Json dispatch(const std::string& operation, const Json& arguments) {
         require(!DbgIsDebugging(), "Detach the existing target before attaching");
         auto pid = number(arguments, "pid", 0, MAXDWORD);
         if(!pid) throw Failure("invalid_parameter", "pid must be nonzero");
+        launchInitialized = false;
+        loopStopped = false;
         auto generation = pauseGeneration.load();
         StartingTarget transition;
         command("attach " + hex(duint(pid)));
-        targetStarting = false;
-        require(DbgIsDebugging(), "Target attach failed; inspect retained debugger diagnostics");
+        require(DbgIsDebugging() || launchInitialized.load(), "Target attach failed; inspect retained debugger diagnostics");
         waitStopped(generation, end, false);
-        require(DbgIsDebugging() && DbgGetProcessId() == pid, "Attach did not establish the requested process");
+        require(DbgIsDebugging() && readableStop() && DbgGetProcessId() == pid, "Attach did not establish the requested process");
         lastLaunch = nullptr;
         return status();
     }
@@ -765,6 +781,8 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* first
     } else if(type == GUI_SET_DEBUG_STATE) {
         auto state = DBGSTATE(reinterpret_cast<uintptr_t>(first));
         contextReady = state == paused;
+        if(state == initialized) { launchInitialized = true; queueChanged.notify_all(); }
+        if(state == stopped) { loopStopped = true; queueChanged.notify_all(); }
         if(state == paused) ++pauseGeneration;
         event({{"event", "state"}, {"state", state == paused ? "stopped" : state == running ? "running" : state == stopped ? "detached" : "initialized"}, {"stop_confirmed", state == paused && readableStop()}});
     } else if(type == GUI_ADD_MSG_TO_LOG || type == GUI_ADD_MSG_TO_LOG_HTML || type == GUI_SYMBOL_LOG_ADD) {

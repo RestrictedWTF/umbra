@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+umbra-setup = { path = "../setup" }
 common = { path = "../common" }
 windows = { workspace = true }
 models = { path = "../models" }
@@ -11,6 +12,7 @@ rmcp = { workspace = true, features = ["transport-io"] }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+memchr = "2"
 schemars = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -22,5 +24,16 @@ static-backends = { path = "../static-backends" }
 disassembler = { path = "../disassembler" }
 dbgeng = { path = "../dbgeng" }
 etw = { path = "../etw" }
+frida = { path = "../frida" }
+emulation = { path = "../emulation" }
+instrumentation = { path = "../instrumentation" }
+comparison = { path = "../comparison" }
+forensics = { path = "../forensics" }
+fuzzing = { path = "../fuzzing" }
+network = { path = "../network" }
+solver = { path = "../solver" }
+android = { path = "../android" }
+unity = { path = "../unity" }
+nativeaot = { path = "../nativeaot" }
 ttd = { path = "../ttd" }
 symbols = { path = "../symbols" }

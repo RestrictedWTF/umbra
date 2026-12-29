@@ -7,8 +7,6 @@ edition = "2021"
 common = { path = "../common" }
 models = { path = "../models" }
 ferrisetw = "1.2"
-tokio = { workspace = true }
-tracing = { workspace = true }
 windows = { workspace = true }
 lazy_static = "1.4"
 serde_json = { workspace = true }

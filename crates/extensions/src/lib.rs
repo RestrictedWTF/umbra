@@ -141,12 +141,11 @@ struct EventCallbacksObject {
 
 impl EventCallbacksObject {
     fn new(sender: EventSender) -> *mut Self {
-        let this = Box::into_raw(Box::new(Self {
+        Box::into_raw(Box::new(Self {
             vtable: &Self::VTABLE,
             refcount: AtomicU32::new(1),
             sender,
-        }));
-        this
+        }))
     }
 
     unsafe fn from_this(this: *mut std::ffi::c_void) -> *mut Self {

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 fn timeout() -> u32 {
     5000
@@ -446,48 +447,21 @@ pub struct OperationEntry {
     pub schema: Value,
 }
 
-fn leak_operation_name(name: &str) -> &'static str {
-    match name {
-        "launch" => "launch",
-        "attach" => "attach",
-        "open_dump" => "open_dump",
-        "connect" => "connect",
-        "detach" => "detach",
-        "list_sessions" => "list_sessions",
-        "status" => "status",
-        "resume" => "resume",
-        "break" => "break",
-        "cancel" => "cancel",
-        "wait" => "wait",
-        "step" => "step",
-        "run_until" => "run_until",
-        "read_memory" => "read_memory",
-        "write_memory" => "write_memory",
-        "get_registers" => "get_registers",
-        "register_write" => "register_write",
-        "stack_trace" => "stack_trace",
-        "list_threads" => "list_threads",
-        "thread_select" => "thread_select",
-        "list_modules" => "list_modules",
-        "breakpoint_create" => "breakpoint_create",
-        "breakpoint_update" => "breakpoint_update",
-        "remove_breakpoint" => "remove_breakpoint",
-        "list_breakpoints" => "list_breakpoints",
-        "lookup_symbol" => "lookup_symbol",
-        "symbol_at" => "symbol_at",
-        "resolve_type" => "resolve_type",
-        "evaluate" => "evaluate",
-        "disassemble" => "disassemble",
-        "poll_events" => "poll_events",
-        "terminate" => "terminate",
-        "restart" => "restart",
-        "symbols_path" => "symbols_path",
-        "symbols_reload" => "symbols_reload",
-        "memory_query" => "memory_query",
-        "memory_search" => "memory_search",
-        "memory_export" => "memory_export",
-        "dump_write" => "dump_write",
-        other => Box::leak(other.to_string().into_boxed_str()),
+impl OperationEntry {
+    fn render(&self, detailed: bool) -> Value {
+        let mut value = json!({
+            "operation": self.operation,
+            "description": self.description,
+            "session_required": self.session_required,
+            "mutates_state": self.mutates_state,
+        });
+        if detailed {
+            value["arguments_schema"] = self.schema.clone();
+        }
+        if let Some(notes) = self.limitations {
+            value["limitations"] = json!(notes);
+        }
+        value
     }
 }
 
@@ -507,9 +481,16 @@ pub fn entries(backend: &str) -> Vec<OperationEntry> {
             let Some(name) = properties["operation"]["const"].as_str() else {
                 continue;
             };
-            if name != "list_sessions" && !crate::supported_operations(backend).contains(&name) {
+            let name = if name == "list_sessions" {
+                "list_sessions"
+            } else if let Some(&supported) = crate::supported_operations(backend)
+                .iter()
+                .find(|&&s| s == name)
+            {
+                supported
+            } else {
                 continue;
-            }
+            };
             let mut arguments = properties
                 .get("arguments")
                 .cloned()
@@ -520,7 +501,7 @@ pub fn entries(backend: &str) -> Vec<OperationEntry> {
             let (description, mutates) = metadata(name);
             let notes = limitations(backend, name);
             entries.push(OperationEntry {
-                operation: leak_operation_name(name),
+                operation: name,
                 description,
                 session_required: !matches!(
                     name,
@@ -536,22 +517,37 @@ pub fn entries(backend: &str) -> Vec<OperationEntry> {
     entries
 }
 
-pub fn catalogue(backend: &str) -> Vec<Value> {
+struct HelpEntry {
+    entry: OperationEntry,
+    folded_description: String,
+}
+
+fn index(backend: &str) -> Vec<HelpEntry> {
     entries(backend)
         .into_iter()
-        .map(|entry| {
-            let mut value = json!({
-                "operation": entry.operation,
-                "description": entry.description,
-                "session_required": entry.session_required,
-                "mutates_state": entry.mutates_state,
-                "arguments_schema": entry.schema,
-            });
-            if let Some(notes) = entry.limitations {
-                value["limitations"] = json!(notes);
-            }
-            value
+        .map(|entry| HelpEntry {
+            folded_description: entry.description.to_lowercase(),
+            entry,
         })
+        .collect()
+}
+
+fn help_entries(backend: &str) -> &'static [HelpEntry] {
+    static GDB: LazyLock<Vec<HelpEntry>> = LazyLock::new(|| index("gdb"));
+    static LLDB: LazyLock<Vec<HelpEntry>> = LazyLock::new(|| index("lldb"));
+    static X64DBG: LazyLock<Vec<HelpEntry>> = LazyLock::new(|| index("x64dbg"));
+    match backend {
+        "gdb" => &GDB,
+        "lldb" => &LLDB,
+        "x64dbg" => &X64DBG,
+        _ => &[],
+    }
+}
+
+pub fn catalogue(backend: &str) -> Vec<Value> {
+    help_entries(backend)
+        .iter()
+        .map(|item| item.entry.render(true))
         .collect()
 }
 
@@ -570,42 +566,39 @@ pub fn help(
     if limit == 0 || limit > 100 {
         return Err(invalid("limit must be between 1 and 100"));
     }
-    let entries = catalogue(backend);
+    let entries = help_entries(backend);
     if let Some(operation) = operation {
-        let mut entry = entries
-            .into_iter()
-            .find(|entry| entry["operation"] == operation)
-            .ok_or_else(|| invalid(format!("Unknown {backend} operation '{operation}'")))?;
+        let index = entries
+            .binary_search_by(|item| item.entry.operation.cmp(operation))
+            .map_err(|_| invalid(format!("Unknown {backend} operation '{operation}'")))?;
+        let mut entry = entries[index].entry.render(true);
         entry["tool"] = json!(backend);
         return Ok(entry);
     }
     let query = query.unwrap_or_default().to_lowercase();
-    let matching: Vec<_> = entries
-        .into_iter()
-        .filter(|entry| {
-            query.is_empty()
-                || entry["operation"]
-                    .as_str()
-                    .is_some_and(|s| s.contains(&query))
-                || entry["description"]
-                    .as_str()
-                    .is_some_and(|s| s.to_lowercase().contains(&query))
-        })
-        .collect();
-    let total = matching.len();
-    let operations: Vec<_> = matching
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|mut entry| {
-            entry.as_object_mut().unwrap().remove("arguments_schema");
-            entry
-        })
-        .collect();
-    let end = offset.saturating_add(operations.len());
-    Ok(
-        json!({"tool":backend,"total":total,"operations":operations,"next_offset":if end < total {Some(end)} else {None}}),
-    )
+    let range = offset..offset.saturating_add(limit);
+    let mut operations = Vec::with_capacity(limit.min(entries.len()));
+    let mut total = 0;
+    for item in entries {
+        if !query.is_empty()
+            && !item.entry.operation.contains(&query)
+            && !item.folded_description.contains(&query)
+        {
+            continue;
+        }
+        if range.contains(&total) {
+            operations.push(item.entry.render(false));
+        }
+        total += 1;
+    }
+    let mut result = json!({
+        "tool":backend,
+        "total":total,
+        "operations":null,
+        "next_offset":(range.end < total).then_some(range.end)
+    });
+    result["operations"] = Value::Array(operations);
+    Ok(result)
 }
 
 fn metadata(name: &str) -> (&'static str, bool) {
@@ -755,6 +748,63 @@ mod tests {
             launch.arguments().unwrap()["args"],
             json!(["a b", "--literal=;|"])
         );
+    }
+
+    #[test]
+    fn paged_help_matches_the_full_catalogue_including_limitations() {
+        for backend in ["gdb", "lldb", "x64dbg"] {
+            let full = catalogue(backend);
+            assert!(full
+                .windows(2)
+                .all(|pair| pair[0]["operation"].as_str() < pair[1]["operation"].as_str()));
+            for query in ["", "LiSt", "session", "\u{212a}", "no such entry"] {
+                let lower = query.to_lowercase();
+                let expected: Vec<_> = full
+                    .iter()
+                    .filter(|entry| {
+                        entry["operation"].as_str().unwrap().contains(&lower)
+                            || entry["description"]
+                                .as_str()
+                                .unwrap()
+                                .to_lowercase()
+                                .contains(&lower)
+                    })
+                    .cloned()
+                    .map(|mut row| {
+                        row.as_object_mut().unwrap().remove("arguments_schema");
+                        row
+                    })
+                    .collect();
+                for offset in (0..=expected.len()).step_by(7).chain([usize::MAX]) {
+                    let page = help(backend, None, Some(query), offset, 7).unwrap();
+                    let end = offset.saturating_add(7);
+                    assert_eq!(page["total"], expected.len());
+                    assert_eq!(
+                        page["next_offset"],
+                        json!((end < expected.len()).then_some(end))
+                    );
+                    assert_eq!(
+                        page["operations"],
+                        json!(&expected[offset.min(expected.len())..end.min(expected.len())])
+                    );
+                }
+            }
+        }
+        assert!(entries("other").is_empty());
+        assert!(catalogue("other").is_empty());
+        assert!(help("other", None, None, 0, 1).is_err());
+    }
+
+    #[test]
+    fn exact_help_preserves_typed_schemas_across_calls() {
+        for backend in ["gdb", "lldb", "x64dbg"] {
+            for entry in entries(backend) {
+                let lookup = || help(backend, Some(entry.operation), None, 0, 1).unwrap();
+                let mut first = lookup();
+                assert_eq!(first["arguments_schema"].take(), entry.schema);
+                assert_eq!(lookup()["arguments_schema"], entry.schema);
+            }
+        }
     }
 
     #[test]

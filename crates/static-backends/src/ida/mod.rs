@@ -214,9 +214,12 @@ async fn frame<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Result<Option
     }
 }
 
-fn drain_diagnostics(
-    mut stream: tokio::process::ChildStderr,
-) -> (mpsc::Receiver<Vec<u8>>, tokio::task::JoinHandle<()>) {
+struct PipeReader<T> {
+    receiver: mpsc::Receiver<T>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn drain_diagnostics(mut stream: tokio::process::ChildStderr) -> PipeReader<Vec<u8>> {
     let (sender, receiver) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
@@ -230,15 +233,12 @@ fn drain_diagnostics(
             }
         }
     });
-    (receiver, task)
+    PipeReader { receiver, task }
 }
 
 fn read_frames(
     mut output: BufReader<tokio::process::ChildStdout>,
-) -> (
-    mpsc::Receiver<Result<Option<Vec<u8>>>>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> PipeReader<Result<Option<Vec<u8>>>> {
     let (sender, receiver) = mpsc::channel(32);
     let task = tokio::spawn(async move {
         loop {
@@ -259,7 +259,7 @@ fn read_frames(
             }
         }
     });
-    (receiver, task)
+    PipeReader { receiver, task }
 }
 
 pub(crate) async fn create(config: RuntimeConfig) -> Result<Arc<dyn Session>> {
@@ -320,7 +320,7 @@ pub(crate) async fn create(config: RuntimeConfig) -> Result<Arc<dyn Session>> {
         .stderr
         .take()
         .ok_or_else(|| failure("Missing IDA host stderr"))?;
-    let (diagnostic_receiver, diagnostic_reader) = drain_diagnostics(diagnostics);
+    let diagnostic_reader = drain_diagnostics(diagnostics);
     let timeout_ms = config.timeout_ms.clamp(100, 600_000);
     let hello = time::timeout(
         Duration::from_millis(u64::from(timeout_ms.min(30_000))),
@@ -340,16 +340,14 @@ pub(crate) async fn create(config: RuntimeConfig) -> Result<Arc<dyn Session>> {
             "IDA host did not prove the owned headless runtime contract",
         ));
     }
-    let (incoming, output_reader) = read_frames(output);
+    let output_reader = read_frames(output);
     let (requests, receiver) = mpsc::channel(32);
     let (abandoned, abandoned_receiver) = mpsc::channel(1);
     tokio::spawn(async move {
         supervise(
             child,
             input,
-            incoming,
             output_reader,
-            diagnostic_receiver,
             diagnostic_reader,
             receiver,
             abandoned_receiver,
@@ -414,19 +412,58 @@ impl Session for Client {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+type PendingResponses = HashMap<u64, oneshot::Sender<Result<Value>>>;
+
+fn route_response(
+    bytes: &[u8],
+    pending: &mut PendingResponses,
+    close_id: Option<u64>,
+) -> std::result::Result<Option<Value>, String> {
+    let record: Value =
+        serde_json::from_slice(bytes).map_err(|error| format!("Invalid IDA host JSON: {error}"))?;
+    let id = record
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or("IDA host record omitted id")?;
+    if close_id == Some(id) {
+        return Ok(Some(record));
+    }
+    let sender = pending
+        .remove(&id)
+        .ok_or_else(|| format!("Uncorrelated IDA host response {id}"))?;
+    let _ = sender.send(map_host_record(&record));
+    Ok(None)
+}
+
+async fn read_close_record(
+    frames: &mut mpsc::Receiver<Result<Option<Vec<u8>>>>,
+    pending: &mut PendingResponses,
+    close_id: u64,
+    deadline: Instant,
+) -> Result<Value> {
+    loop {
+        let bytes = time::timeout_at(deadline, frames.recv())
+            .await
+            .map_err(|_| DebugError::Timeout)?
+            .transpose()?
+            .flatten()
+            .ok_or_else(|| failure("IDA host exited before close acknowledgement"))?;
+        if let Some(record) = route_response(&bytes, pending, Some(close_id)).map_err(failure)? {
+            return Ok(record);
+        }
+    }
+}
+
 async fn supervise(
     mut child: Child,
     mut input: tokio::process::ChildStdin,
-    mut incoming: mpsc::Receiver<Result<Option<Vec<u8>>>>,
-    output_reader: tokio::task::JoinHandle<()>,
-    mut diagnostic_receiver: mpsc::Receiver<Vec<u8>>,
-    diagnostic_reader: tokio::task::JoinHandle<()>,
+    mut output_reader: PipeReader<Result<Option<Vec<u8>>>>,
+    mut diagnostic_reader: PipeReader<Vec<u8>>,
     mut requests: mpsc::Receiver<Request>,
     mut abandoned: mpsc::Receiver<()>,
     idausr: IsolatedIdaUsr,
 ) {
-    let mut pending: HashMap<u64, oneshot::Sender<Result<Value>>> = HashMap::new();
+    let mut pending = PendingResponses::new();
     let mut retained_diagnostics = VecDeque::new();
     let mut shutdown_response: Option<(oneshot::Sender<Result<Value>>, Result<Value>)> = None;
     let reason = loop {
@@ -465,52 +502,36 @@ async fn supervise(
                     let _ = request.response.send(Err(failure("IDA host transport write failed")));
                     break "IDA host transport write failed".into();
                 }
-                pending.insert(request.id, request.response);
                 if closing {
-                    let reply = time::timeout(Duration::from_secs(15), incoming.recv()).await;
-                    if let Some(sender) = pending.remove(&request.id) {
-                        match reply {
-                            Ok(Some(Ok(Some(bytes)))) => {
-                                if let Ok(record) = serde_json::from_slice::<Value>(&bytes) {
-                                    let mapped = map_host_record(&record);
-                                    shutdown_response = Some((sender, mapped));
-                                } else {
-                                    let _ = sender.send(Err(failure("Invalid IDA host close response")));
-                                }
-                            }
-                            Ok(Some(Ok(None))) | Ok(None) => {
-                                let _ = sender.send(Err(failure("IDA host exited before close acknowledgement")));
-                            }
-                            Ok(Some(Err(error))) => {
-                                let _ = sender.send(Err(error));
-                            }
-                            Err(_) => {
-                                let _ = sender.send(Err(DebugError::Timeout));
-                            }
+                    let deadline = request.deadline.min(Instant::now() + Duration::from_secs(15));
+                    match read_close_record(
+                        &mut output_reader.receiver,
+                        &mut pending,
+                        request.id,
+                        deadline,
+                    ).await {
+                        Ok(record) => {
+                            shutdown_response = Some((request.response, map_host_record(&record)));
+                        }
+                        Err(error) => {
+                            let _ = request.response.send(Err(error));
                         }
                     }
                     break "IDA host closed".into();
                 }
+                pending.insert(request.id, request.response);
             }
-            record = incoming.recv() => {
+            record = output_reader.receiver.recv() => {
                 let record = match record {
                     Some(Ok(Some(bytes))) => bytes,
                     Some(Ok(None)) | None => break "IDA host closed stdout".into(),
                     Some(Err(error)) => break error.to_string(),
                 };
-                let record: Value = match serde_json::from_slice(&record) {
-                    Ok(value) => value,
-                    Err(error) => break format!("Invalid IDA host JSON: {error}"),
-                };
-                let Some(id) = record.get("id").and_then(Value::as_u64) else {
-                    break "IDA host record omitted id".into();
-                };
-                let Some(sender) = pending.remove(&id) else {
-                    break format!("Uncorrelated IDA host response {id}");
-                };
-                let _ = sender.send(map_host_record(&record));
+                if let Err(reason) = route_response(&record, &mut pending, None) {
+                    break reason;
+                }
             }
-            Some(bytes) = diagnostic_receiver.recv() => {
+            Some(bytes) = diagnostic_reader.receiver.recv() => {
                 retained_diagnostics.extend(bytes);
                 while retained_diagnostics.len() > MAX_DIAGNOSTICS {
                     retained_diagnostics.pop_front();
@@ -563,8 +584,8 @@ async fn supervise(
             "{reason}; worker exited; cleanup: {cleanup:?}{diag}"
         ))));
     }
-    output_reader.abort();
-    diagnostic_reader.abort();
+    output_reader.task.abort();
+    diagnostic_reader.task.abort();
     drop(idausr);
 }
 
@@ -585,4 +606,73 @@ fn map_host_record(record: &Value) -> Result<Value> {
         .get("result")
         .cloned()
         .ok_or_else(|| failure("IDA host response omitted result and error"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn close_reply(records: &[Value], pending: &mut PendingResponses) -> Result<Value> {
+        let (tx, mut frames) = mpsc::channel(records.len().max(1));
+        for record in records {
+            let mut bytes = serde_json::to_vec(record).unwrap();
+            bytes.push(b'\n');
+            tx.try_send(Ok(Some(bytes))).unwrap();
+        }
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let record = read_close_record(&mut frames, pending, 2, deadline).await?;
+        map_host_record(&record)
+    }
+
+    #[tokio::test]
+    async fn close_rejects_unrelated_id() {
+        let reply = json!({"id": 99, "result": {"closed": true}});
+        let valid = json!({"id": 2, "result": "closed"});
+        let result = close_reply(&[reply, valid], &mut PendingResponses::new()).await;
+        assert!(matches!(result, Err(DebugError::Target { .. })));
+    }
+
+    #[tokio::test]
+    async fn close_rejects_missing_id() {
+        let reply = json!({"result": {"closed": true}});
+        let valid = json!({"id": 2, "result": "closed"});
+        let result = close_reply(&[reply, valid], &mut PendingResponses::new()).await;
+        assert!(matches!(result, Err(DebugError::Target { .. })));
+    }
+
+    #[tokio::test]
+    async fn close_routes_an_earlier_response_to_its_caller() {
+        let (sender, mut reply) = oneshot::channel();
+        let mut pending = PendingResponses::from([(1, sender)]);
+        let records = [
+            json!({"id": 1, "result": "earlier"}),
+            json!({"id": 2, "result": "closed"}),
+        ];
+        assert_eq!(close_reply(&records, &mut pending).await.unwrap(), "closed");
+        assert_eq!(reply.try_recv().unwrap().unwrap(), "earlier");
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_preserves_the_matching_result() {
+        let reply = json!({"id": 2, "result": {"closed": true, "saved": false}});
+        let result = close_reply(&[reply], &mut PendingResponses::new()).await;
+        assert_eq!(result.unwrap(), json!({"closed": true, "saved": false}));
+    }
+
+    #[tokio::test]
+    async fn close_preserves_the_matching_error() {
+        let reply = json!({"id": 2, "error": {"code": "timeout"}});
+        let result = close_reply(&[reply], &mut PendingResponses::new()).await;
+        assert!(matches!(result, Err(DebugError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn close_honors_the_deadline_without_a_reply() {
+        let (_sender, mut frames) = mpsc::channel(1);
+        let result =
+            read_close_record(&mut frames, &mut PendingResponses::new(), 2, Instant::now()).await;
+        assert!(matches!(result, Err(DebugError::Timeout)));
+    }
 }

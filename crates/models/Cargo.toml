@@ -7,3 +7,6 @@ edition = "2021"
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+archmage = "=0.9.33"

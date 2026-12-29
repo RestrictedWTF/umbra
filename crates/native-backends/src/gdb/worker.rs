@@ -307,9 +307,11 @@ impl Worker {
             supervise(
                 child,
                 stdin,
-                request_rx,
-                control_rx,
-                input_rx,
+                SupervisorChannels {
+                    requests: request_rx,
+                    control: control_rx,
+                    input: input_rx,
+                },
                 state,
                 changed,
                 execution_owner,
@@ -593,7 +595,7 @@ impl Worker {
                 return Err(target_error("GDB wait cancelled"));
             }
             if matches!(state.state.as_str(), "stopped" | "exited")
-                && after.map_or(true, |sequence| state.stop_sequence > sequence)
+                && after.is_none_or(|sequence| state.stop_sequence > sequence)
             {
                 return Ok(self.status());
             }
@@ -787,16 +789,25 @@ fn process_input(
     Ok(())
 }
 
+struct SupervisorChannels {
+    requests: mpsc::Receiver<Request>,
+    control: mpsc::UnboundedReceiver<Control>,
+    input: mpsc::Receiver<Input>,
+}
+
 async fn supervise(
     mut child: Child,
     mut stdin: ChildStdin,
-    mut requests: mpsc::Receiver<Request>,
-    mut control: mpsc::UnboundedReceiver<Control>,
-    mut input: mpsc::Receiver<Input>,
+    channels: SupervisorChannels,
     state: Arc<Mutex<Snapshot>>,
     changed: watch::Sender<u64>,
     execution_owner: Arc<AtomicU64>,
 ) {
+    let SupervisorChannels {
+        mut requests,
+        mut control,
+        mut input,
+    } = channels;
     let mut pending: HashMap<u64, Pending> = HashMap::new();
     let mut token = 1u64;
     let mut target_owner = None;

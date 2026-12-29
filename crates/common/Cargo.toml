@@ -10,3 +10,6 @@ serde_json = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+archmage = "=0.9.33"

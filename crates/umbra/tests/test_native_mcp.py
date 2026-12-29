@@ -356,6 +356,14 @@ class ProtocolLifecycleTests(unittest.TestCase):
         self.assertEqual(caught.exception.error["code"], code)
         return caught.exception.error
 
+    def test_eof_before_lifecycle_selection_is_clean(self):
+        for discover in (False, True):
+            with self.subTest(discover=discover):
+                client = self.client(discover=discover)
+                client.close()
+                self.assertFalse(client.force_killed, list(client.stderr))
+                self.assertEqual(client.process.returncode, 0, list(client.stderr))
+
     def test_discovery_advertises_identity_versions_capabilities_and_cache_defaults(self):
         client = self.client()
         discovery = client.discovery
@@ -450,6 +458,13 @@ class NativeCatalogueTests(unittest.TestCase):
     def setUp(self):
         self.client = McpClient()
         self.addCleanup(self.client.close)
+
+    def test_catalogue_only_server_exits_cleanly_at_eof(self):
+        result = self.client.call("umbra_help", {"category": "symbols"})
+        self.assertEqual(result["category"], "symbols")
+        self.client.close()
+        self.assertFalse(self.client.force_killed, list(self.client.stderr))
+        self.assertEqual(self.client.process.returncode, 0)
 
     def test_initial_tools_keep_native_operation_schemas_out(self):
         tools = self.client.request("tools/list", {})["tools"]

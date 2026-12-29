@@ -636,10 +636,8 @@ fn read_unicode_string(engine: &DebugEngine, addr: u64) -> Option<String> {
         .read_virtual(buffer_ptr, &mut bytes)
         .ok()?;
     bytes.truncate(read as usize);
-    let utf16: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let utf16: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
     let s = String::from_utf16_lossy(&utf16);
     if s.is_empty() {
         None
@@ -1725,14 +1723,14 @@ impl DebugSession {
             .as_ref()
             .is_none_or(|handle| handle.is_finished());
         if !matches!(previous, Some(Ok(()))) {
-            if finished {
-                return previous.unwrap_or_else(|| {
-                    Err(DebugError::Com {
-                        message: "engine thread exited before shutdown completed".into(),
-                    })
-                });
-            }
             if pending.is_none() {
+                if finished {
+                    return previous.unwrap_or_else(|| {
+                        Err(DebugError::Com {
+                            message: "engine thread exited before shutdown completed".into(),
+                        })
+                    });
+                }
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.command_tx
                     .send(EngineCommand::Shutdown { respond: tx })
@@ -2218,5 +2216,64 @@ impl Drop for DebugSession {
         if let Ok(mut h) = self.engine_thread_handle.lock() {
             let _ = h.take();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_retry_consumes_buffered_success_after_engine_thread_exits() {
+        common::ensure_com_initialized().unwrap();
+        let client = DebugClient::new(dbgeng::create_client().unwrap());
+        let interrupt = client.query_control().unwrap().interrupt_handle();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let thread_handle = std::thread::spawn(move || {
+            if let Ok(EngineCommand::Shutdown { respond }) = cmd_rx.recv() {
+                let _ = release_rx.recv();
+                let _ = respond.send(Ok(()));
+            }
+        });
+
+        let session = DebugSession {
+            id: "shutdown-retry-test".into(),
+            target_type: "process".into(),
+            target: "test.exe".into(),
+            command_tx: cmd_tx,
+            engine_thread_handle: Mutex::new(Some(thread_handle)),
+            detached: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            interrupt,
+            shutdown_state: tokio::sync::Mutex::new(None),
+            shutdown_result: Mutex::new(None),
+            kernel_execution: None,
+        };
+
+        {
+            let first = session.shutdown();
+            tokio::pin!(first);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), &mut first).await;
+        }
+
+        let _ = release_tx.send(());
+        loop {
+            let done = session
+                .engine_thread_handle
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|h| h.is_finished());
+            if done {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        assert!(session.shutdown().await.is_ok());
+        assert!(session.detached.load(Ordering::SeqCst));
+        assert!(session.shutdown().await.is_ok());
     }
 }
